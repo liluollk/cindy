@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { after, test } from 'node:test';
@@ -97,7 +97,15 @@ async function openRealHostOrcaEnv(opts = {}) {
   const profileDir = opts.profileDir ?? mkdtempSync(path.join(os.tmpdir(), 'cindy-host-orca-pr4-'));
   if (!opts.profileDir) cleanupPaths.push(profileDir);
   const ownerId = opts.ownerId ?? `orca-pr4-${randomUUID().slice(0, 8)}`;
-  configureAppDataDir(path.join(profileDir, 'app-data'));
+  const appDataDir = path.join(profileDir, 'app-data');
+  mkdirSync(appDataDir, { recursive: true });
+  if (opts.enableInterruptedTurnAutoResume) {
+    writeFileSync(
+      path.join(appDataDir, 'interrupted-turn-auto-resume-settings.json'),
+      JSON.stringify({ enabled: true }),
+    );
+  }
+  configureAppDataDir(appDataDir);
   configureHostOwner({ userDataDir: profileDir, ownerId });
 
   const sharedProfile = process.env.XDT_OFFICIAL_SHARED_PROFILE;
@@ -233,6 +241,7 @@ async function openRealHostOrcaEnv(opts = {}) {
     loadClearBoundary: async () => null,
     assertProviderExecutionSupported() {},
     admitLocalRoute: async () => {},
+    ...(opts.hasAssistantProgressAfter ? { hasAssistantProgressAfter: opts.hasAssistantProgressAfter } : {}),
   });
 
   const orca = createHostOrca({
@@ -3723,6 +3732,314 @@ test('4.02-N & 4.05-N r3: Host separates lookup failure (throw, store-error) fro
       assert.equal(leadTexts.filter((t) => t.includes('reminder')).length, 1);
       assert.equal(leadTexts.some((t) => t.includes(`HOST_FINAL_AB_${mode}`)), false);
       await h.closeWithoutDelete();
+    }
+  });
+});
+
+test('4.05-N r4: real Host auto-resume inherits unresolved explicit report only on matching retrySourceClientId across confirmed, unknown, still-failing, independent B, and manual retry controls', async (t) => {
+  await withPeerCollabFlag(true, async () => {
+    const settleTicks = async (n = 25) => {
+      for (let i = 0; i < n; i += 1) await new Promise((r) => setImmediate(r));
+    };
+
+    for (const scenario of ['confirmed', 'unknown', 'still-failing']) {
+      let failing = false;
+      let lookupHits = 0;
+      const h = await openRealHostOrcaEnv({
+        enableInterruptedTurnAutoResume: true,
+        hasAssistantProgressAfter: async () => true,
+        onWrapTx: (txArgs) => {
+          if (failing && txArgs?.action === 'getMessagesByIds') {
+            lookupHits += 1;
+            throw new Error(`host-r4-${scenario}-lookup-fail`);
+          }
+        },
+      });
+      const leadId = `lead-h405r4-${scenario}`;
+      const sidM = `sh5r4-${scenario}-m`;
+      const sidP = `sh5r4-${scenario}-p`;
+      const widM = `wh5r4-${scenario}-m`;
+      const widP = `wh5r4-${scenario}-p`;
+      seedTeam(h.rawDb, `team-h405r4-${scenario}`, leadId, [
+        { workerId: widM, sessionId: sidM, label: 'Main' },
+        { workerId: widP, sessionId: sidP, label: 'Peer' },
+      ]);
+      await h.hub.setTeamLinks({
+        teamId: `team-h405r4-${scenario}`,
+        actor: 'lead',
+        changes: [{ memberASessionId: sidM, memberBSessionId: sidP, action: 'connect' }],
+      });
+      try {
+        const w0 = await h.team.sendToWorker({ callerLeadSessionId: leadId, targetSessionId: sidM, message: 'WARMUP_R4' });
+        assert.equal(w0.ok, true);
+        await settleUntil(() => h.maker.getSession(sidM)?.isTurnRunning() === true, 'warmup started');
+        await h.finishTurn(sidM, 'WARMUP_DONE');
+        await settleUntil(() => (h.deliveredTurns.get(leadId)?.length ?? 0) >= 1, 'warmup bridged');
+        await h.finishTurn(leadId, 'ack warmup');
+        const baseLead = (h.deliveredTurns.get(leadId) ?? []).length;
+
+        const pWake = await h.hub.sendPeerMessage({
+          senderSessionId: sidP,
+          recipientSessionId: sidM,
+          requestId: `h405r4-wake-${scenario}`,
+          messageKind: 'notice',
+          expectsReply: false,
+          body: 'PEER_INFO_WAKE',
+        });
+        assert.equal(pWake.ok, true);
+        await settleUntil(() => h.maker.getSession(sidM)?.isTurnRunning() === true, 'peer woke main');
+
+        const steerA = await h.team.sendToWorker({
+          callerLeadSessionId: leadId,
+          targetSessionId: sidM,
+          message: `TASK_A_${scenario}`,
+          delivery: 'steer',
+        });
+        assert.equal(steerA.ok, true);
+        assert.equal(steerA.wakeKind, 'steered');
+        await settleTicks(15);
+        const snapBeforeErr = h.coordinator.getActiveTurnDeliveredInputs(sidM);
+        const idA = snapBeforeErr?.inputs.find((entry) => entry.sourceKind === 'orca-lead')?.clientId;
+        assert.ok(idA);
+
+        failing = true;
+        if (scenario === 'unknown') {
+          const finish = h.team.captureLocalWorkerReport(sidM);
+          await finish(true, { delivered: false, deliveryUnknown: true });
+        } else {
+          await h.explicitReportToLead({
+            workerSessionId: sidM,
+            workerId: widM,
+            leadSessionId: leadId,
+            message: `EXPLICIT_A_${scenario}`,
+          });
+          await settleUntil(() => (h.deliveredTurns.get(leadId)?.length ?? 0) > baseLead, 'explicit report reached lead');
+          await h.finishTurn(leadId, 'ack explicit');
+        }
+        assert.equal(lookupHits, 2);
+        if (scenario !== 'still-failing') failing = false;
+
+        t.mock.timers.enable({ apis: ['setTimeout'] });
+        const mSess = h.maker.getSession(sidM);
+        const token = mSess.sendOptions.at(-1)?.turnAttemptToken;
+        const stamp = typeof token === 'number' ? { turnAttemptToken: token } : {};
+        mSess.emit({ type: 'text', data: { text: 'partial progress before overload', isFinal: true }, ...stamp });
+        mSess.emit({
+          type: 'error',
+          data: { message: 'Upstream overloaded', reason: 'upstream-overload', isTerminal: true },
+          ...stamp,
+        });
+        await settleTicks(30);
+        assert.ok(h.input.projection(sidM).autoResumePending, `real auto-resume must arm for ${scenario}`);
+
+        for (
+          let i = 0;
+          i < 120 && !(h.input.projection(sidM).turnInProgress && h.maker.getSession(sidM)?.isTurnRunning());
+          i += 1
+        ) {
+          t.mock.timers.tick(500);
+          await settleTicks(15);
+        }
+        const mResumed = h.maker.getSession(sidM);
+        assert.equal(mResumed?.isTurnRunning(), true, `real auto-resume must start turn for ${scenario}`);
+        const resumedSnap = h.coordinator.getActiveTurnDeliveredInputs(sidM);
+        assert.equal(resumedSnap?.inputs.some((entry) => entry.retrySourceClientId === idA), true);
+
+        await h.finishTurn(sidM, `FINAL_A_${scenario}`);
+        await settleTicks(40);
+        if (h.maker.getSession(leadId)?.isTurnRunning()) {
+          await h.finishTurn(leadId, 'ack post resume');
+        }
+        await settleTicks(20);
+        t.mock.timers.reset();
+
+        const leadTexts = (h.deliveredTurns.get(leadId) ?? []).slice(baseLead).map((x) => x.text);
+        const stateA = h.team.getWorkerPendingLeadAssignments(sidM).find((x) => x.assignmentId === idA)?.status;
+        if (scenario === 'confirmed') {
+          assert.equal(stateA, 'settled');
+          assert.equal(leadTexts.filter((x) => x.includes(`EXPLICIT_A_${scenario}`)).length, 1);
+          assert.equal(leadTexts.some((x) => x.includes(`FINAL_A_${scenario}`)), false);
+          assert.equal(leadTexts.some((x) => x.includes('reminder')), false);
+        } else if (scenario === 'unknown') {
+          assert.equal(stateA, 'delivery_unknown');
+          assert.equal(leadTexts.length, 0);
+        } else {
+          assert.notEqual(stateA, 'settled');
+          assert.equal(leadTexts.filter((x) => x.includes(`EXPLICIT_A_${scenario}`)).length, 1);
+          assert.equal(leadTexts.filter((x) => x.includes('reminder')).length, 1);
+          assert.equal(leadTexts.some((x) => x.includes(`FINAL_A_${scenario}`)), false);
+        }
+      } finally {
+        t.mock.timers.reset();
+        await h.closeWithoutDelete();
+      }
+    }
+
+    let failingInd = false;
+    const hInd = await openRealHostOrcaEnv({
+      enableInterruptedTurnAutoResume: true,
+      hasAssistantProgressAfter: async () => true,
+      onWrapTx: (txArgs) => {
+        if (failingInd && txArgs?.action === 'getMessagesByIds') {
+          throw new Error('host-r4-ind-fail');
+        }
+      },
+    });
+    seedTeam(hInd.rawDb, 'team-h405r4-ind', 'lead-h405r4-ind', [
+      { workerId: 'wh5r4-ind-m', sessionId: 'sh5r4-ind-m', label: 'Main' },
+      { workerId: 'wh5r4-ind-p', sessionId: 'sh5r4-ind-p', label: 'Peer' },
+    ]);
+    await hInd.hub.setTeamLinks({
+      teamId: 'team-h405r4-ind',
+      actor: 'lead',
+      changes: [{ memberASessionId: 'sh5r4-ind-m', memberBSessionId: 'sh5r4-ind-p', action: 'connect' }],
+    });
+    try {
+      await hInd.hub.sendPeerMessage({
+        senderSessionId: 'sh5r4-ind-p',
+        recipientSessionId: 'sh5r4-ind-m',
+        requestId: 'h405r4-ind-wake',
+        messageKind: 'notice',
+        expectsReply: false,
+        body: 'PEER_WAKE_IND',
+      });
+      await settleUntil(() => hInd.maker.getSession('sh5r4-ind-m')?.isTurnRunning() === true, 'ind peer wake');
+      await hInd.team.sendToWorker({
+        callerLeadSessionId: 'lead-h405r4-ind',
+        targetSessionId: 'sh5r4-ind-m',
+        message: 'TASK_OLD_A',
+        delivery: 'steer',
+      });
+      await settleTicks(15);
+      const idOldA = hInd.coordinator.getActiveTurnDeliveredInputs('sh5r4-ind-m')?.inputs.find((x) => x.sourceKind === 'orca-lead')?.clientId;
+      assert.ok(idOldA);
+      failingInd = true;
+      await hInd.explicitReportToLead({
+        workerSessionId: 'sh5r4-ind-m',
+        workerId: 'wh5r4-ind-m',
+        leadSessionId: 'lead-h405r4-ind',
+        message: 'EXPLICIT_OLD_A',
+      });
+      await settleUntil(() => (hInd.deliveredTurns.get('lead-h405r4-ind')?.length ?? 0) >= 1, 'old A explicit');
+      await hInd.finishTurn('lead-h405r4-ind', 'ack old A');
+      t.mock.timers.enable({ apis: ['setTimeout'] });
+      const mOld = hInd.maker.getSession('sh5r4-ind-m');
+      const oldToken = mOld.sendOptions.at(-1)?.turnAttemptToken;
+      const oldStamp = typeof oldToken === 'number' ? { turnAttemptToken: oldToken } : {};
+      mOld.emit({ type: 'text', data: { text: 'old partial', isFinal: true }, ...oldStamp });
+      mOld.emit({
+        type: 'error',
+        data: { message: 'Upstream overloaded', reason: 'upstream-overload', isTerminal: true },
+        ...oldStamp,
+      });
+      await settleTicks(30);
+      assert.ok(hInd.input.projection('sh5r4-ind-m').autoResumePending, 'old A armed auto-resume suppression');
+      t.mock.timers.reset();
+
+      const sendB = await hInd.team.sendToWorker({
+        callerLeadSessionId: 'lead-h405r4-ind',
+        targetSessionId: 'sh5r4-ind-m',
+        message: 'INDEPENDENT_B',
+      });
+      assert.equal(sendB.ok, true);
+      await settleUntil(() => hInd.maker.getSession('sh5r4-ind-m')?.isTurnRunning() === true, 'independent B started');
+      const idB = hInd.coordinator.getActiveTurnDeliveredInputs('sh5r4-ind-m')?.inputs.find((x) => x.sourceKind === 'orca-lead')?.clientId;
+      assert.ok(idB);
+      assert.notEqual(idB, idOldA);
+      await hInd.finishTurn('sh5r4-ind-m', 'FINAL_INDEPENDENT_B');
+      await settleUntil(
+        () => (hInd.deliveredTurns.get('lead-h405r4-ind') ?? []).some((x) => x.text.includes('FINAL_INDEPENDENT_B')),
+        'independent B auto-bridged cleanly',
+      );
+      assert.equal(hInd.team.getWorkerPendingLeadAssignments('sh5r4-ind-m').find((x) => x.assignmentId === idB)?.status, 'settled');
+      assert.equal(
+        (hInd.deliveredTurns.get('lead-h405r4-ind') ?? []).some((x) => x.text.includes('reminder')),
+        false,
+      );
+      await hInd.finishTurn('lead-h405r4-ind', 'ack B');
+    } finally {
+      t.mock.timers.reset();
+      await hInd.closeWithoutDelete();
+    }
+
+    let failingManual = false;
+    const hMan = await openRealHostOrcaEnv({
+      onWrapTx: (txArgs) => {
+        if (failingManual && txArgs?.action === 'getMessagesByIds') {
+          throw new Error('host-r4-manual-fail');
+        }
+      },
+    });
+    seedTeam(hMan.rawDb, 'team-h405r4-man', 'lead-h405r4-man', [
+      { workerId: 'wh5r4-man-m', sessionId: 'sh5r4-man-m', label: 'Main' },
+      { workerId: 'wh5r4-man-p', sessionId: 'sh5r4-man-p', label: 'Peer' },
+    ]);
+    await hMan.hub.setTeamLinks({
+      teamId: 'team-h405r4-man',
+      actor: 'lead',
+      changes: [{ memberASessionId: 'sh5r4-man-m', memberBSessionId: 'sh5r4-man-p', action: 'connect' }],
+    });
+    try {
+      await hMan.hub.sendPeerMessage({
+        senderSessionId: 'sh5r4-man-p',
+        recipientSessionId: 'sh5r4-man-m',
+        requestId: 'h405r4-man-wake',
+        messageKind: 'notice',
+        expectsReply: false,
+        body: 'PEER_WAKE_MANUAL',
+      });
+      await settleUntil(() => hMan.maker.getSession('sh5r4-man-m')?.isTurnRunning() === true, 'manual wake');
+      await hMan.team.sendToWorker({
+        callerLeadSessionId: 'lead-h405r4-man',
+        targetSessionId: 'sh5r4-man-m',
+        message: 'MANUAL_RETRY_A',
+        delivery: 'steer',
+      });
+      await settleTicks(15);
+      const idManA = hMan.coordinator.getActiveTurnDeliveredInputs('sh5r4-man-m')?.inputs.find((x) => x.sourceKind === 'orca-lead')?.clientId;
+      assert.ok(idManA);
+      const baseManual = (hMan.deliveredTurns.get('lead-h405r4-man') ?? []).length;
+      failingManual = true;
+      await hMan.explicitReportToLead({
+        workerSessionId: 'sh5r4-man-m',
+        workerId: 'wh5r4-man-m',
+        leadSessionId: 'lead-h405r4-man',
+        message: 'EXPLICIT_MANUAL_A',
+      });
+      failingManual = false;
+      await settleUntil(() => (hMan.deliveredTurns.get('lead-h405r4-man')?.length ?? 0) > baseManual, 'manual explicit');
+      await hMan.finishTurn('lead-h405r4-man', 'ack manual explicit');
+      await hMan.finishTurn('sh5r4-man-m', 'MANUAL_ERR_BEFORE_RETRY', 'error');
+      await settleTicks(20);
+      assert.equal(hMan.team.getWorkerPendingLeadAssignments('sh5r4-man-m').find((x) => x.assignmentId === idManA)?.status, 'settled');
+      await hMan.coordinator.retryLastError('sh5r4-man-m');
+      await settleUntil(() => hMan.maker.getSession('sh5r4-man-m')?.isTurnRunning() === true, 'manual retry started');
+      const sendC = await hMan.team.sendToWorker({
+        callerLeadSessionId: 'lead-h405r4-man',
+        targetSessionId: 'sh5r4-man-m',
+        message: 'MANUAL_NORMAL_C',
+      });
+      assert.equal(sendC.ok, true);
+      await hMan.finishTurn('sh5r4-man-m', 'MANUAL_RETRY_FINAL_A');
+      await settleTicks(30);
+      const manualLeadTexts = (hMan.deliveredTurns.get('lead-h405r4-man') ?? []).slice(baseManual).map((x) => x.text);
+      assert.equal(manualLeadTexts.filter((x) => x.includes('EXPLICIT_MANUAL_A')).length, 1);
+      assert.equal(manualLeadTexts.some((x) => x.includes('MANUAL_RETRY_FINAL_A')), false);
+
+      const baseC = (hMan.deliveredTurns.get('lead-h405r4-man') ?? []).length;
+      await settleUntil(() => hMan.maker.getSession('sh5r4-man-m')?.isTurnRunning() === true, 'normal C dequeued');
+      await hMan.finishTurn('sh5r4-man-m', 'NORMAL_C_ERR', 'error');
+      await settleUntil(() => (hMan.deliveredTurns.get('lead-h405r4-man')?.length ?? 0) > baseC, 'normal C error bridged');
+      await hMan.finishTurn('lead-h405r4-man', 'ack normal C err');
+      await hMan.coordinator.retryLastError('sh5r4-man-m');
+      await settleUntil(() => hMan.maker.getSession('sh5r4-man-m')?.isTurnRunning() === true, 'normal C manual retry');
+      await hMan.finishTurn('sh5r4-man-m', 'NORMAL_C_RECOVERED');
+      await settleUntil(
+        () => (hMan.deliveredTurns.get('lead-h405r4-man') ?? []).slice(baseC).some((x) => x.text.includes('NORMAL_C_RECOVERED')),
+        'normal C manual retry delivers final text',
+      );
+    } finally {
+      await hMan.closeWithoutDelete();
     }
   });
 });

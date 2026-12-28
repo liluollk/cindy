@@ -2584,6 +2584,11 @@ export function createOrcaTeamService(deps: OrcaTeamServiceDeps): OrcaTeamServic
     const snap = capture.deliveredTurn;
     const turnInstanceId = snap?.sessionInstanceId ?? null;
     const turnGeneration = snap?.vendorTurnGeneration ?? capture.turnGeneration ?? null;
+    const currentRetrySourceIds = new Set(
+      (snap?.inputs ?? [])
+        .map((item) => item.retrySourceClientId)
+        .filter((id): id is string => typeof id === 'string' && id.length > 0),
+    );
     const retainedAll = peerUnresolvedExplicitReports.get(params.sessionId) ?? [];
     const matchedRetained: typeof retainedAll = [];
     const remainingRetained: typeof retainedAll = [];
@@ -2596,7 +2601,32 @@ export function createOrcaTeamService(deps: OrcaTeamServiceDeps): OrcaTeamServic
         entry.vendorTurnGeneration === null
         || turnGeneration === null
         || entry.vendorTurnGeneration === turnGeneration;
-      if (instanceMatches && generationMatches) {
+      let retrySourceMatchesEntry = false;
+      if (currentRetrySourceIds.size > 0) {
+        const entryInputIds = new Set<string>();
+        for (const orig of entry.capturedDelivered.inputs) {
+          if (orig.clientId) entryInputIds.add(orig.clientId);
+          if (orig.retrySourceClientId) entryInputIds.add(orig.retrySourceClientId);
+          for (const alias of orig.mergedClientIds ?? []) {
+            if (alias) entryInputIds.add(alias);
+          }
+          if (orig.orcaPeer?.teamMessageId) entryInputIds.add(orig.orcaPeer.teamMessageId);
+        }
+        retrySourceMatchesEntry = [...currentRetrySourceIds].some((id) => entryInputIds.has(id));
+      }
+      const sameInstanceStrict =
+        entry.sessionInstanceId !== null
+        && turnInstanceId !== null
+        && entry.sessionInstanceId === turnInstanceId;
+      const notOlderOnSameInstance =
+        !sameInstanceStrict
+        || entry.vendorTurnGeneration === null
+        || turnGeneration === null
+        || turnGeneration >= entry.vendorTurnGeneration;
+      if (
+        (instanceMatches && generationMatches)
+        || (retrySourceMatchesEntry && notOlderOnSameInstance)
+      ) {
         matchedRetained.push(entry);
       } else if (
         !instanceMatches

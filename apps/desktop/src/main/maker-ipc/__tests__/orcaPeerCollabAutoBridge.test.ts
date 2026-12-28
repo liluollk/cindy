@@ -27,6 +27,7 @@ import {
   type OrcaPeerCollabTxResult,
 } from '../../localDb/worker/opHandlers/orcaPeerCollabTx.js';
 import { AgentInputCoordinator } from '../agent-input-coordinator.desktop.js';
+import { AutoResumeBookkeeping } from '../autoResumeBookkeeping.js';
 import { createOrcaInterAgentDispatcher } from '../orcaInterAgentDispatcher.js';
 import {
   createDbOrcaTeamResolvers,
@@ -127,6 +128,8 @@ function seedTeam(
 interface DesktopPr4HarnessOptions {
   enabled?: boolean;
   dbPath?: string;
+  hasAssistantProgressAfter?: (sessionId: string, userClientId: string) => Promise<boolean>;
+  onResumableTurnError?: NonNullable<ConstructorParameters<typeof AgentInputCoordinator>[0]['onResumableTurnError']>;
   onWrapTx?: (args: OrcaPeerCollabTxArgs) => void | OrcaPeerCollabTxResult | Promise<void | OrcaPeerCollabTxResult>;
   onResolveTeamContext?: (sessionId: string) => void | Promise<void>;
   onSteerToAgent?: (sessionId: string, text: string, sendOpts: Record<string, unknown>) => void | Promise<void>;
@@ -287,6 +290,8 @@ function createDesktopPr4Harness(opts: DesktopPr4HarnessOptions = {}) {
     getSdkSessionId: async (sid) => `sdk-${sid}`,
     getAgentKind: () => 'claude-code',
     closeSessionForRebuild: async () => undefined,
+    ...(opts.hasAssistantProgressAfter ? { hasAssistantProgressAfter: opts.hasAssistantProgressAfter } : {}),
+    ...(opts.onResumableTurnError ? { onResumableTurnError: opts.onResumableTurnError } : {}),
     getTurnSessionIdentity: (sid) => ensureLiveSession(sid),
     getTurnGeneration: (sid) => generationOf(sid),
     supportsSameTurnSteer: () => true,
@@ -820,6 +825,14 @@ function createDesktopPr4Harness(opts: DesktopPr4HarnessOptions = {}) {
     }
   };
 
+  const rebuildSessionInstance = (sid: string) => {
+    const nextInst = `inst-${sid}-${randomUUID().slice(0, 8)}`;
+    sessionInstanceIds.set(sid, nextInst);
+    turnGenerations.set(sid, 0);
+    liveSessions.delete(sid);
+    return ensureLiveSession(sid);
+  };
+
   return {
     tempDir,
     dbPath,
@@ -838,6 +851,7 @@ function createDesktopPr4Harness(opts: DesktopPr4HarnessOptions = {}) {
     autoBridgeCalls,
     lastDeliveredSnapshots,
     ensureLiveSession,
+    rebuildSessionInstance,
     generationOf,
     instanceIdOf,
     setEnabled: (v: boolean) => { enabled = v; },
@@ -3885,5 +3899,300 @@ describe('Orca peer collab AutoBridge, restart recovery, and 4-worker integratio
       expect(h.autoBridgeCalls[0]!.message).toContain('reminder');
       expect(h.autoBridgeCalls[0]!.message).not.toContain(`FINAL_AB_${mode}`);
     }
+  });
+
+  it('4.05-C r4: Desktop auto-resume inherits unresolved explicit report only on matching retrySourceClientId across same-instance, rebuilt-instance, unknown, still-failing, independent B, and manual retry controls', async () => {
+    for (const scenario of ['confirmed-same-inst', 'unknown-same-inst', 'still-failing-same-inst', 'confirmed-rebuilt-inst'] as const) {
+      let failing = false;
+      let lookupHits = 0;
+      const bookkeeping = new AutoResumeBookkeeping({
+        persistSuppressedError: () => undefined,
+        markOutcome: () => undefined,
+        rollbackGuardPendingResume: () => undefined,
+        abandonTakeover: () => undefined,
+      });
+      const h = createDesktopPr4Harness({
+        hasAssistantProgressAfter: async () => true,
+        onResumableTurnError: () => ({
+          reason: 'upstream-overload',
+          attempt: 1,
+          maxAttempts: 5,
+          sessionTotal: 1,
+        }),
+        onWrapTx: (args) => {
+          if (failing && args.action === 'getMessagesByIds') {
+            lookupHits += 1;
+            throw new Error(`desktop-r4-${scenario}-lookup-fail`);
+          }
+        },
+      });
+      disposers.push(() => h.dispose());
+
+      const leadId = `lead-d405r4-${scenario}`;
+      const sidM = `sd5r4-${scenario}-m`;
+      const sidP = `sd5r4-${scenario}-p`;
+      const widM = `wd5r4-${scenario}-m`;
+      const widP = `wd5r4-${scenario}-p`;
+      seedTeam(h.rawDb, `team-d405r4-${scenario}`, leadId, [
+        { workerId: widM, sessionId: sidM, label: 'Main' },
+        { workerId: widP, sessionId: sidP, label: 'Peer' },
+      ]);
+      await h.hub.setTeamLinks({
+        teamId: `team-d405r4-${scenario}`,
+        actor: 'lead',
+        changes: [{ memberASessionId: sidM, memberBSessionId: sidP, action: 'connect' }],
+      });
+
+      const warm = await h.team.sendToWorker({ callerLeadSessionId: leadId, targetSessionId: sidM, message: 'WARMUP_D4' });
+      expect(warm.ok).toBe(true);
+      await h.completeTurn(sidM, 'WARM_DONE');
+      await settleUntil(() => (h.deliveredTurns.get(leadId)?.length ?? 0) >= 1, 'warmup delivered to lead');
+      h.finishLeadTurn(leadId);
+      const baseLead = (h.deliveredTurns.get(leadId) ?? []).length;
+      const baseBridge = h.autoBridgeCalls.length;
+
+      const pWake = await h.hub.sendPeerMessage({
+        senderSessionId: sidP,
+        recipientSessionId: sidM,
+        requestId: `d405r4-wake-${scenario}`,
+        messageKind: 'notice',
+        expectsReply: false,
+        body: 'PEER_INFO',
+      });
+      expect(pWake.ok).toBe(true);
+      await settleUntil(() => h.busySessions.has(sidM), 'peer woke main');
+      h.rawDb.prepare(`UPDATE orca_workers SET status = 'running' WHERE id = ?`).run(widM);
+      const steerA = await h.team.sendToWorker({
+        callerLeadSessionId: leadId,
+        targetSessionId: sidM,
+        message: `TASK_A_${scenario}`,
+        delivery: 'steer',
+      });
+      expect(steerA.ok && steerA.wakeKind === 'steered').toBe(true);
+      const snapBeforeErr = h.coordinator.getActiveTurnDeliveredInputs(sidM);
+      const idA = snapBeforeErr?.inputs.find((entry) => entry.sourceKind === 'orca-lead')?.clientId;
+      expect(idA).toBeTruthy();
+      const inst0 = h.instanceIdOf(sidM);
+      const gen0 = h.generationOf(sidM);
+
+      failing = true;
+      if (scenario === 'unknown-same-inst') {
+        const finish = h.team.captureLocalWorkerReport(sidM);
+        await finish(true, { delivered: false, deliveryUnknown: true });
+      } else {
+        await h.explicitReportToLead({
+          workerSessionId: sidM,
+          workerId: widM,
+          leadSessionId: leadId,
+          message: `EXPLICIT_A_${scenario}`,
+        });
+        h.finishLeadTurn(leadId);
+      }
+      expect(lookupHits).toBe(2);
+      if (scenario !== 'still-failing-same-inst') failing = false;
+
+      const dtErr = h.coordinator.getActiveTurnDeliveredInputs(sidM, {
+        vendorTurnGeneration: gen0,
+        sessionInstanceId: inst0,
+      });
+      const suppressedCapture = h.team.captureWorkerTerminalTurn(sidM, {
+        deliveredTurn: dtErr,
+        vendorTurnGeneration: gen0,
+        sessionInstanceId: inst0,
+      });
+      h.busySessions.delete(sidM);
+      h.coordinator.onTurnEvent(sidM, 'error', 'Upstream overloaded', {
+        reason: 'upstream-overload',
+      });
+      const attemptToken = h.coordinator.getAutoResumeAttemptToken(sidM);
+      expect(attemptToken).not.toBeNull();
+      bookkeeping.stashSuppressedError(sidM, { message: 'Upstream overloaded', reason: 'upstream-overload' }, attemptToken);
+      expect(
+        bookkeeping.stashOrcaSuppressedTerminal(sidM, {
+          status: 'error',
+          finalText: 'ERR',
+          capture: suppressedCapture,
+        }),
+      ).toBe(true);
+
+      if (scenario === 'confirmed-rebuilt-inst') {
+        h.rebuildSessionInstance(sidM);
+        expect(h.instanceIdOf(sidM)).not.toBe(inst0);
+      }
+      const outcome = await h.coordinator.autoRetryLastError(sidM, attemptToken!);
+      expect(outcome).toBe('resumed');
+      await settleUntil(() => h.busySessions.has(sidM), 'auto-resume dispatched');
+      const resumedSnap = h.coordinator.getActiveTurnDeliveredInputs(sidM);
+      expect(resumedSnap?.inputs.some((entry) => entry.retrySourceClientId === idA)).toBe(true);
+      if (scenario === 'confirmed-rebuilt-inst') {
+        expect(h.instanceIdOf(sidM)).not.toBe(inst0);
+        expect(h.generationOf(sidM)).toBe(1);
+      } else {
+        expect(h.instanceIdOf(sidM)).toBe(inst0);
+        expect(h.generationOf(sidM)).toBe(gen0 + 1);
+      }
+
+      await h.completeTurn(sidM, `FINAL_A_${scenario}`);
+      const newLeadTexts = (h.deliveredTurns.get(leadId) ?? []).slice(baseLead).map((x) => x.text);
+      const newBridgeTexts = h.autoBridgeCalls.slice(baseBridge).map((x) => x.message);
+      const stateA = h.team.getWorkerPendingLeadAssignments(sidM).find((x) => x.assignmentId === idA)?.status;
+      if (scenario === 'confirmed-same-inst' || scenario === 'confirmed-rebuilt-inst') {
+        expect(stateA).toBe('settled');
+        expect(newLeadTexts.filter((x) => x.includes(`EXPLICIT_A_${scenario}`))).toHaveLength(1);
+        expect(newBridgeTexts).toHaveLength(0);
+      } else if (scenario === 'unknown-same-inst') {
+        expect(stateA).toBe('delivery_unknown');
+        expect(newLeadTexts).toHaveLength(0);
+        expect(newBridgeTexts).toHaveLength(0);
+      } else {
+        expect(stateA).not.toBe('settled');
+        expect(newLeadTexts.filter((x) => x.includes(`EXPLICIT_A_${scenario}`))).toHaveLength(1);
+        expect(newBridgeTexts).toHaveLength(1);
+        expect(newBridgeTexts[0]).toContain('reminder');
+        expect(newBridgeTexts[0]).not.toContain(`FINAL_A_${scenario}`);
+      }
+    }
+
+    for (const rebuildBeforeB of [false, true]) {
+      let failingInd = false;
+      const hInd = createDesktopPr4Harness({
+        onWrapTx: (args) => {
+          if (failingInd && args.action === 'getMessagesByIds') {
+            throw new Error('desktop-r4-ind-fail');
+          }
+        },
+      });
+      disposers.push(() => hInd.dispose());
+      const tag = rebuildBeforeB ? 'rebuilt' : 'same';
+      const leadId = `lead-d405r4-ind-${tag}`;
+      const sidM = `sd5r4-ind-${tag}-m`;
+      const sidP = `sd5r4-ind-${tag}-p`;
+      const widM = `wd5r4-ind-${tag}-m`;
+      const widP = `wd5r4-ind-${tag}-p`;
+      seedTeam(hInd.rawDb, `team-d405r4-ind-${tag}`, leadId, [
+        { workerId: widM, sessionId: sidM, label: 'Main' },
+        { workerId: widP, sessionId: sidP, label: 'Peer' },
+      ]);
+      await hInd.hub.setTeamLinks({
+        teamId: `team-d405r4-ind-${tag}`,
+        actor: 'lead',
+        changes: [{ memberASessionId: sidM, memberBSessionId: sidP, action: 'connect' }],
+      });
+      await hInd.hub.sendPeerMessage({
+        senderSessionId: sidP,
+        recipientSessionId: sidM,
+        requestId: `d405r4-ind-wake-${tag}`,
+        messageKind: 'notice',
+        expectsReply: false,
+        body: 'PEER_INFO_IND',
+      });
+      await settleUntil(() => hInd.busySessions.has(sidM), 'ind peer wake');
+      hInd.rawDb.prepare(`UPDATE orca_workers SET status = 'running' WHERE id = ?`).run(widM);
+      await hInd.team.sendToWorker({
+        callerLeadSessionId: leadId,
+        targetSessionId: sidM,
+        message: 'OLD_TASK_A',
+        delivery: 'steer',
+      });
+      const idOldA = hInd.coordinator.getActiveTurnDeliveredInputs(sidM)?.inputs.find((x) => x.sourceKind === 'orca-lead')?.clientId;
+      expect(idOldA).toBeTruthy();
+
+      failingInd = true;
+      await hInd.explicitReportToLead({
+        workerSessionId: sidM,
+        workerId: widM,
+        leadSessionId: leadId,
+        message: 'EXPLICIT_OLD_A',
+      });
+      hInd.finishLeadTurn(leadId);
+      hInd.busySessions.delete(sidM);
+      hInd.coordinator.onTurnEvent(sidM, 'error', 'suppressed-before-b');
+      if (rebuildBeforeB) hInd.rebuildSessionInstance(sidM);
+
+      const bridgeBeforeB = hInd.autoBridgeCalls.length;
+      const sendB = await hInd.team.sendToWorker({
+        callerLeadSessionId: leadId,
+        targetSessionId: sidM,
+        message: 'INDEPENDENT_B',
+      });
+      expect(sendB.ok).toBe(true);
+      await settleUntil(() => hInd.busySessions.has(sidM), 'independent B started');
+      const idB = hInd.coordinator.getActiveTurnDeliveredInputs(sidM)?.inputs.find((x) => x.sourceKind === 'orca-lead')?.clientId;
+      expect(idB).toBeTruthy();
+      expect(idB).not.toBe(idOldA);
+      await hInd.completeTurn(sidM, 'FINAL_INDEPENDENT_B');
+      const bBridges = hInd.autoBridgeCalls.slice(bridgeBeforeB);
+      expect(bBridges).toHaveLength(1);
+      expect(bBridges[0]!.message).toContain('FINAL_INDEPENDENT_B');
+      expect(bBridges[0]!.message).not.toContain('reminder');
+      expect(hInd.team.getWorkerPendingLeadAssignments(sidM).find((x) => x.assignmentId === idB)?.status).toBe('settled');
+    }
+
+    let failingManual = false;
+    const hMan = createDesktopPr4Harness({
+      onWrapTx: (args) => {
+        if (failingManual && args.action === 'getMessagesByIds') {
+          throw new Error('desktop-r4-manual-fail');
+        }
+      },
+    });
+    disposers.push(() => hMan.dispose());
+    seedTeam(hMan.rawDb, 'team-d405r4-man', 'lead-d405r4-man', [
+      { workerId: 'wd5r4-man-m', sessionId: 'sd5r4-man-m', label: 'Main' },
+      { workerId: 'wd5r4-man-p', sessionId: 'sd5r4-man-p', label: 'Peer' },
+    ]);
+    await hMan.hub.setTeamLinks({
+      teamId: 'team-d405r4-man',
+      actor: 'lead',
+      changes: [{ memberASessionId: 'sd5r4-man-m', memberBSessionId: 'sd5r4-man-p', action: 'connect' }],
+    });
+    await hMan.hub.sendPeerMessage({
+      senderSessionId: 'sd5r4-man-p',
+      recipientSessionId: 'sd5r4-man-m',
+      requestId: 'd405r4-man-wake',
+      messageKind: 'notice',
+      expectsReply: false,
+      body: 'PEER_WAKE_MANUAL',
+    });
+    await settleUntil(() => hMan.busySessions.has('sd5r4-man-m'), 'manual wake');
+    hMan.rawDb.prepare(`UPDATE orca_workers SET status = 'running' WHERE id = 'wd5r4-man-m'`).run();
+    await hMan.team.sendToWorker({
+      callerLeadSessionId: 'lead-d405r4-man',
+      targetSessionId: 'sd5r4-man-m',
+      message: 'MANUAL_A',
+      delivery: 'steer',
+    });
+    const idManA = hMan.coordinator.getActiveTurnDeliveredInputs('sd5r4-man-m')?.inputs.find((x) => x.sourceKind === 'orca-lead')?.clientId;
+    expect(idManA).toBeTruthy();
+    failingManual = true;
+    await hMan.explicitReportToLead({
+      workerSessionId: 'sd5r4-man-m',
+      workerId: 'wd5r4-man-m',
+      leadSessionId: 'lead-d405r4-man',
+      message: 'EXPLICIT_MANUAL_A',
+    });
+    failingManual = false;
+    hMan.finishLeadTurn('lead-d405r4-man');
+    await hMan.completeTurn('sd5r4-man-m', 'MANUAL_ERR', { status: 'error' });
+    expect(hMan.team.getWorkerPendingLeadAssignments('sd5r4-man-m').find((x) => x.assignmentId === idManA)?.status).toBe('settled');
+    expect(hMan.autoBridgeCalls).toHaveLength(0);
+    await hMan.coordinator.retryLastError('sd5r4-man-m');
+    await settleUntil(() => hMan.busySessions.has('sd5r4-man-m'), 'manual retry started');
+    const sendC = await hMan.team.sendToWorker({
+      callerLeadSessionId: 'lead-d405r4-man',
+      targetSessionId: 'sd5r4-man-m',
+      message: 'MANUAL_NORMAL_C',
+    });
+    expect(sendC.ok).toBe(true);
+    await hMan.completeTurn('sd5r4-man-m', 'MANUAL_RETRY_FINAL_A');
+    expect(hMan.autoBridgeCalls).toHaveLength(0);
+    await settleUntil(() => hMan.busySessions.has('sd5r4-man-m'), 'normal C dequeued');
+    await hMan.completeTurn('sd5r4-man-m', 'NORMAL_C_ERR', { status: 'error' });
+    expect(hMan.autoBridgeCalls).toHaveLength(1);
+    await hMan.coordinator.retryLastError('sd5r4-man-m');
+    await settleUntil(() => hMan.busySessions.has('sd5r4-man-m'), 'normal C manual retry');
+    await hMan.completeTurn('sd5r4-man-m', 'NORMAL_C_RECOVERED');
+    expect(hMan.autoBridgeCalls).toHaveLength(2);
+    expect(hMan.autoBridgeCalls[1]!.message).toContain('NORMAL_C_RECOVERED');
   });
 });
