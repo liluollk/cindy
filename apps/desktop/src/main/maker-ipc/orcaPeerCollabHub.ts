@@ -202,6 +202,7 @@ export interface OrcaPeerCollabHub {
     | {
         ok: false;
         deduplicated?: boolean;
+        retryable?: boolean;
         errorCode: string;
         message: string;
         record?: OrcaTeamMessageRecord;
@@ -325,8 +326,11 @@ export interface OrcaPeerCollabHub {
   resolveTurnLeadAssignments(params: {
     sessionId: string;
     deliveredTurn: ActiveTurnDeliveredSnapshot | null;
+    teamId?: string;
+    maxAttempts?: number;
   }): Promise<{
     provenanceComplete: boolean;
+    lookupFailed: boolean;
     enteredLeadAssignmentIds: string[];
     resumedLeadAssignmentIds: string[];
     participatingLeadAssignmentIds: string[];
@@ -1491,7 +1495,16 @@ export function createOrcaPeerCollabHub(deps: OrcaPeerCollabHubDeps): OrcaPeerCo
         sessionId: params.senderSessionId,
         deliveredTurn: activeSnap,
         teamId: senderCtx.teamId,
+        maxAttempts: 2,
       });
+      if (attribution.lookupFailed && attribution.enteredLeadAssignmentIds.length < 2) {
+        return {
+          ok: false as const,
+          retryable: true as const,
+          errorCode: 'ASSIGNMENT_LOOKUP_FAILED',
+          message: 'Unable to determine turn assignment attribution due to temporary lookup failure; please retry',
+        };
+      }
       if (attribution.provenanceComplete && attribution.participatingLeadAssignmentIds.length === 1) {
         resolvedAssignmentId = attribution.participatingLeadAssignmentIds[0]!;
       }
@@ -2378,8 +2391,10 @@ export function createOrcaPeerCollabHub(deps: OrcaPeerCollabHubDeps): OrcaPeerCo
     sessionId: string;
     deliveredTurn: ActiveTurnDeliveredSnapshot | null;
     teamId?: string;
+    maxAttempts?: number;
   }): Promise<{
     provenanceComplete: boolean;
+    lookupFailed: boolean;
     enteredLeadAssignmentIds: string[];
     resumedLeadAssignmentIds: string[];
     participatingLeadAssignmentIds: string[];
@@ -2388,38 +2403,55 @@ export function createOrcaPeerCollabHub(deps: OrcaPeerCollabHubDeps): OrcaPeerCo
     if (!snap || snap.inputs.length === 0) {
       return {
         provenanceComplete: Boolean(snap?.provenanceComplete),
+        lookupFailed: false,
         enteredLeadAssignmentIds: [],
         resumedLeadAssignmentIds: [],
         participatingLeadAssignmentIds: [],
       };
     }
+    const lookupIds: string[] = [];
+    for (const entry of snap.inputs) {
+      if (entry.sourceKind === 'orca-lead') continue;
+      if (entry.sourceKind === 'orca-peer') {
+        const msgId = entry.orcaPeer?.teamMessageId ?? entry.clientId;
+        if (msgId) lookupIds.push(msgId);
+        for (const alias of entry.mergedClientIds ?? []) {
+          if (alias) lookupIds.push(alias);
+        }
+        for (const targetId of entry.orcaPeer?.replyToMessageIds ?? []) {
+          if (targetId) lookupIds.push(targetId);
+        }
+        if (entry.orcaPeer?.replyToMessageId) {
+          lookupIds.push(entry.orcaPeer.replyToMessageId);
+        }
+      } else {
+        const noticeIds = parseNoticeQuestionIds(entry.clientId, ALL_WAIT_NOTICE_PREFIXES);
+        if (noticeIds.length > 0) lookupIds.push(...noticeIds);
+      }
+    }
+
     const resumedLeadSet = new Set<string>();
-    const teamId = params.teamId ?? (await deps.resolveTeamContext(params.sessionId).catch(() => null))?.teamId;
-    if (teamId) {
-      const lookupIds: string[] = [];
-      for (const entry of snap.inputs) {
-        if (entry.sourceKind === 'orca-lead') continue;
-        if (entry.sourceKind === 'orca-peer') {
-          const msgId = entry.orcaPeer?.teamMessageId ?? entry.clientId;
-          if (msgId) lookupIds.push(msgId);
-          for (const alias of entry.mergedClientIds ?? []) {
-            if (alias) lookupIds.push(alias);
+    let lookupFailed = false;
+    if (lookupIds.length > 0) {
+      const maxAttempts = Math.max(1, params.maxAttempts ?? 1);
+      let lookedUp: OrcaTeamMessageRecord[] | null = null;
+      for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+        try {
+          const teamId = params.teamId ?? (await deps.resolveTeamContext(params.sessionId))?.teamId;
+          if (!teamId) {
+            lookupFailed = true;
+            lookedUp = null;
+            continue;
           }
-          for (const targetId of entry.orcaPeer?.replyToMessageIds ?? []) {
-            if (targetId) lookupIds.push(targetId);
-          }
-          if (entry.orcaPeer?.replyToMessageId) {
-            lookupIds.push(entry.orcaPeer.replyToMessageId);
-          }
-        } else {
-          const noticeIds = parseNoticeQuestionIds(entry.clientId, ALL_WAIT_NOTICE_PREFIXES);
-          if (noticeIds.length > 0) lookupIds.push(...noticeIds);
+          lookedUp = await deps.store.getMessagesByIds({ teamId, messageIds: lookupIds });
+          lookupFailed = false;
+          break;
+        } catch {
+          lookupFailed = true;
+          lookedUp = null;
         }
       }
-      if (lookupIds.length > 0) {
-        const lookedUp = await deps.store
-          .getMessagesByIds({ teamId, messageIds: lookupIds })
-          .catch(() => []);
+      if (!lookupFailed && lookedUp) {
         const byId = new Map(lookedUp.map((m) => [m.id, m]));
         const resolveCanon = (id: string): string => {
           let cur = id;
@@ -2473,7 +2505,8 @@ export function createOrcaPeerCollabHub(deps: OrcaPeerCollabHubDeps): OrcaPeerCo
       ...new Set([...enteredLeadAssignmentIds, ...resumedLeadAssignmentIds]),
     ];
     return {
-      provenanceComplete: snap.provenanceComplete,
+      provenanceComplete: snap.provenanceComplete && !lookupFailed,
+      lookupFailed,
       enteredLeadAssignmentIds,
       resumedLeadAssignmentIds,
       participatingLeadAssignmentIds,

@@ -24,6 +24,7 @@ import * as schema from '../../localDb/schema.js';
 import {
   runOrcaPeerCollabTransaction,
   type OrcaPeerCollabTxArgs,
+  type OrcaPeerCollabTxResult,
 } from '../../localDb/worker/opHandlers/orcaPeerCollabTx.js';
 import { AgentInputCoordinator } from '../agent-input-coordinator.desktop.js';
 import { createOrcaInterAgentDispatcher } from '../orcaInterAgentDispatcher.js';
@@ -126,7 +127,8 @@ function seedTeam(
 interface DesktopPr4HarnessOptions {
   enabled?: boolean;
   dbPath?: string;
-  onWrapTx?: (args: OrcaPeerCollabTxArgs) => void | Promise<void>;
+  onWrapTx?: (args: OrcaPeerCollabTxArgs) => void | OrcaPeerCollabTxResult | Promise<void | OrcaPeerCollabTxResult>;
+  onResolveTeamContext?: (sessionId: string) => void | Promise<void>;
   onSteerToAgent?: (sessionId: string, text: string, sendOpts: Record<string, unknown>) => void | Promise<void>;
   onDispatchHostNotice?: (params: { clientId: string; targetSessionId: string }) => void | Promise<void>;
   sendAutoBridgeOverride?: (params: {
@@ -150,7 +152,10 @@ function createDesktopPr4Harness(opts: DesktopPr4HarnessOptions = {}) {
   const sendOptionsLog: Array<{ sid: string; clientId: string; toolsDisabled: boolean | undefined; path: 'direct' | 'queued' }> = [];
   const store = createOrcaPeerCollabStore(async (txArgs) => {
     txLog.push(txArgs.action);
-    if (opts.onWrapTx) await opts.onWrapTx(txArgs);
+    if (opts.onWrapTx) {
+      const override = await opts.onWrapTx(txArgs);
+      if (override !== undefined) return override;
+    }
     const res = runOrcaPeerCollabTransaction(rawDb, txArgs);
     if (txArgs.action === 'listTeamPeerGraph' && res.ok) {
       const msgs = res.messages ?? [];
@@ -483,10 +488,15 @@ function createDesktopPr4Harness(opts: DesktopPr4HarnessOptions = {}) {
     isSessionRunningError: () => false,
   });
 
+  const dbResolvers = createDbOrcaTeamResolvers();
   hub = createOrcaPeerCollabHub({
     store,
     isEnabled: () => enabled,
-    ...createDbOrcaTeamResolvers(),
+    resolveTeamById: dbResolvers.resolveTeamById,
+    resolveTeamContext: async (sid) => {
+      if (opts.onResolveTeamContext) await opts.onResolveTeamContext(sid);
+      return dbResolvers.resolveTeamContext(sid);
+    },
     getCoordinator: () => coordinator,
     dispatchPeerMessage: (params) =>
       dispatcher.dispatchOrEnqueueOrcaInterAgentMessage({
@@ -3492,5 +3502,388 @@ describe('Orca peer collab AutoBridge, restart recovery, and 4-worker integratio
     expect(hMultiExp.autoBridgeCalls[0]!.message).toContain('reminder');
     expect(hMultiExp.autoBridgeCalls[0]!.message).not.toContain('MULTI_FINAL_TEXT');
     expect(hMultiExp.team.getWorkerPendingLeadAssignments('sd5me-m').every((a) => a.status === 'reminded')).toBe(true);
+  });
+
+  it('4.02-C & 4.05-C r3: Desktop separates lookup failure (throw, store-error, team-error) from empty attribution across single/continuous failures, held B, and A-resumed + B-entered multi-assignment', async () => {
+    for (const failMode of ['throw', 'store-error'] as const) {
+      let remainingFails = 0;
+      const h = createDesktopPr4Harness({
+        onWrapTx: (args) => {
+          if (args.action === 'getMessagesByIds' && remainingFails > 0) {
+            remainingFails -= 1;
+            if (failMode === 'throw') throw new Error('Transient Desktop lookup failure');
+            return { ok: false, errorCode: 'STORE_READ_ERROR', message: 'Transient Desktop store failure' };
+          }
+          return undefined;
+        },
+      });
+      disposers.push(() => h.dispose());
+      seedTeam(h.rawDb, `team-d402r3-${failMode}`, `lead-d402r3-${failMode}`, [
+        { workerId: `wd3-m-${failMode}`, sessionId: `sd3-m-${failMode}`, label: 'Main' },
+        { workerId: `wd3-p-${failMode}`, sessionId: `sd3-p-${failMode}`, label: 'Peer1' },
+        { workerId: `wd3-x-${failMode}`, sessionId: `sd3-x-${failMode}`, label: 'Peer2' },
+      ]);
+      const sidM = `sd3-m-${failMode}`;
+      const sidP = `sd3-p-${failMode}`;
+      const sidX = `sd3-x-${failMode}`;
+      const leadId = `lead-d402r3-${failMode}`;
+      await h.hub.setTeamLinks({
+        teamId: `team-d402r3-${failMode}`,
+        actor: 'lead',
+        changes: [
+          { memberASessionId: sidM, memberBSessionId: sidP, action: 'connect' },
+          { memberASessionId: sidM, memberBSessionId: sidX, action: 'connect' },
+        ],
+      });
+
+      await h.team.sendToWorker({ callerLeadSessionId: leadId, targetSessionId: sidM, message: 'TASK_A_R3' });
+      const idA = (h.deliveredTurns.get(sidM) ?? []).at(-1)!.clientId;
+      const q1 = await h.hub.sendPeerMessage({
+        senderSessionId: sidM,
+        recipientSessionId: sidP,
+        requestId: `d402r3-q1-${failMode}`,
+        body: 'ASK_P1',
+      });
+      if (!q1.ok) throw new Error('expected q1');
+      expect(q1.message.assignmentId).toBe(idA);
+      await h.completeTurn(sidM, 'WAITING_1');
+
+      await h.hub.sendPeerMessage({
+        senderSessionId: sidP,
+        recipientSessionId: sidM,
+        requestId: `d402r3-a1-${failMode}`,
+        messageKind: 'reply',
+        expectsReply: false,
+        replyToMessageIds: [q1.message.id],
+        body: 'ANS_P1',
+      });
+      await h.completeTurn(sidP, 'replied');
+
+      remainingFails = 1;
+      const q2 = await h.hub.sendPeerMessage({
+        senderSessionId: sidM,
+        recipientSessionId: sidX,
+        requestId: `d402r3-q2-${failMode}`,
+        body: 'FOLLOWUP_P2',
+      });
+      expect(remainingFails).toBe(0);
+      if (!q2.ok) throw new Error(`expected q2 to recover on single failure: ${JSON.stringify(q2)}`);
+      expect(q2.message.assignmentId).toBe(idA);
+      const q2DbRow = h.rawDb
+        .prepare(`SELECT assignment_id FROM orca_team_messages WHERE id = ?`)
+        .get(q2.message.id) as { assignment_id: string | null } | undefined;
+      expect(q2DbRow?.assignment_id).toBe(idA);
+      await h.completeTurn(sidM, 'WAITING_2_NOT_FINAL');
+      expect(h.autoBridgeCalls).toHaveLength(0);
+      expect(h.team.getWorkerPendingLeadAssignments(sidM).find((a) => a.assignmentId === idA)?.status).toBe('waiting_peer');
+
+      await h.hub.sendPeerMessage({
+        senderSessionId: sidX,
+        recipientSessionId: sidM,
+        requestId: `d402r3-a2-${failMode}`,
+        messageKind: 'reply',
+        expectsReply: false,
+        replyToMessageIds: [q2.message.id],
+        body: 'ANS_P2',
+      });
+      await h.completeTurn(sidX, 'replied2');
+
+      remainingFails = 99;
+      const q3Fail = await h.hub.sendPeerMessage({
+        senderSessionId: sidM,
+        recipientSessionId: sidX,
+        requestId: `d402r3-q3-cont-${failMode}`,
+        body: 'CONTINUOUS_FAIL_FOLLOWUP',
+      });
+      expect(q3Fail.ok).toBe(false);
+      if (!q3Fail.ok) {
+        expect(q3Fail.errorCode).toBe('ASSIGNMENT_LOOKUP_FAILED');
+        expect(q3Fail.retryable).toBe(true);
+      }
+      const unreservedRow = h.rawDb
+        .prepare(`SELECT id FROM orca_team_messages WHERE request_id = ?`)
+        .get(`d402r3-q3-cont-${failMode}`);
+      expect(unreservedRow).toBeUndefined();
+      expect((h.deliveredTurns.get(sidX) ?? []).filter((t) => t.text.includes('CONTINUOUS_FAIL_FOLLOWUP'))).toHaveLength(0);
+
+      const q3Explicit = await h.hub.sendPeerMessage({
+        senderSessionId: sidM,
+        recipientSessionId: sidX,
+        requestId: `d402r3-q3-exp-${failMode}`,
+        assignmentId: idA,
+        body: 'EXPLICIT_ASSIGNMENT_STILL_WORKS',
+      });
+      expect(q3Explicit.ok).toBe(true);
+      if (!q3Explicit.ok) throw new Error('expected q3Explicit');
+      expect(q3Explicit.message.assignmentId).toBe(idA);
+      await h.completeTurn(sidM, 'WAITING_EXPLICIT');
+      expect(h.autoBridgeCalls).toHaveLength(0);
+      await h.hub.sendPeerMessage({
+        senderSessionId: sidX,
+        recipientSessionId: sidM,
+        requestId: `d402r3-a3-exp-${failMode}`,
+        messageKind: 'reply',
+        expectsReply: false,
+        replyToMessageIds: [q3Explicit.message.id],
+        body: 'ANS_P3',
+      });
+      await h.completeTurn(sidX, 'replied3');
+
+      remainingFails = 0;
+      const q3Retry = await h.hub.sendPeerMessage({
+        senderSessionId: sidM,
+        recipientSessionId: sidX,
+        requestId: `d402r3-q3-cont-${failMode}`,
+        body: 'CONTINUOUS_FAIL_FOLLOWUP',
+      });
+      if (!q3Retry.ok) throw new Error(`expected retry to succeed: ${JSON.stringify(q3Retry)}`);
+      expect(q3Retry.message.assignmentId).toBe(idA);
+      await h.completeTurn(sidM, 'WAITING_3_NOT_FINAL');
+      expect(h.autoBridgeCalls).toHaveLength(0);
+      await h.hub.sendPeerMessage({
+        senderSessionId: sidX,
+        recipientSessionId: sidM,
+        requestId: `d402r3-a3-retry-${failMode}`,
+        messageKind: 'reply',
+        expectsReply: false,
+        replyToMessageIds: [q3Retry.message.id],
+        body: 'ANS_RETRY',
+      });
+      await h.completeTurn(sidX, 'repliedRetry');
+      await h.completeTurn(sidM, 'FINAL_A_R3');
+      expect(h.autoBridgeCalls).toHaveLength(1);
+      expect(h.autoBridgeCalls[0]!.message).toContain('FINAL_A_R3');
+      expect(h.autoBridgeCalls[0]!.message).not.toContain('WAITING_2_NOT_FINAL');
+      expect(h.team.getWorkerPendingLeadAssignments(sidM).find((a) => a.assignmentId === idA)?.status).toBe('settled');
+    }
+
+    for (const scenario of ['single-throw', 'single-store', 'delayed-direct', 'delayed-queued', 'delayed-unknown', 'delayed-rejected', 'cont-direct', 'cont-unknown', 'cont-team-err'] as const) {
+      let remainingMsgFails = 0;
+      let failTeamCtx = false;
+      const h = createDesktopPr4Harness({
+        onWrapTx: (args) => {
+          if (args.action === 'getMessagesByIds' && remainingMsgFails > 0) {
+            remainingMsgFails -= 1;
+            if (scenario === 'single-store') {
+              return { ok: false, errorCode: 'STORE_READ_ERROR', message: 'Store failure' };
+            }
+            throw new Error(`Lookup failure (${scenario})`);
+          }
+          return undefined;
+        },
+        onResolveTeamContext: (sid) => {
+          if (failTeamCtx && sid === `sd5r3-m-${scenario}`) {
+            throw new Error('Team context lookup failed');
+          }
+        },
+      });
+      disposers.push(() => h.dispose());
+      const teamId = `team-d405r3-${scenario}`;
+      const leadId = `lead-d405r3-${scenario}`;
+      const sidM = `sd5r3-m-${scenario}`;
+      const sidP = `sd5r3-p-${scenario}`;
+      const widM = `wd5r3-m-${scenario}`;
+      seedTeam(h.rawDb, teamId, leadId, [
+        { workerId: widM, sessionId: sidM, label: 'Main' },
+        { workerId: `wd5r3-p-${scenario}`, sessionId: sidP, label: 'Peer' },
+      ]);
+      await h.hub.setTeamLinks({
+        teamId,
+        actor: 'lead',
+        changes: [{ memberASessionId: sidM, memberBSessionId: sidP, action: 'connect' }],
+      });
+
+      await h.team.sendToWorker({ callerLeadSessionId: leadId, targetSessionId: sidM, message: 'TASK_A' });
+      const idA = (h.deliveredTurns.get(sidM) ?? []).at(-1)!.clientId;
+      const q = await h.hub.sendPeerMessage({
+        senderSessionId: sidM,
+        recipientSessionId: sidP,
+        requestId: `d405r3-q-${scenario}`,
+        body: 'ASK_P',
+      });
+      if (!q.ok) throw new Error('expected q');
+      await h.completeTurn(sidM, 'WAIT_A');
+      await h.hub.sendPeerMessage({
+        senderSessionId: sidP,
+        recipientSessionId: sidM,
+        requestId: `d405r3-a-${scenario}`,
+        messageKind: 'reply',
+        expectsReply: false,
+        replyToMessageIds: [q.message.id],
+        body: 'ANS_P',
+      });
+      await h.completeTurn(sidP, 'replied');
+
+      await h.team.sendToWorker({ callerLeadSessionId: leadId, targetSessionId: sidM, message: 'HELD_TASK_B' });
+      const idB = h.coordinator.getQueueControlSnapshot(sidM).pendingQueue.find((it) => it.text.includes('HELD_TASK_B'))?.clientId;
+      expect(idB).toBeTruthy();
+      h.coordinator.hold(sidM, idB!);
+
+      if (scenario === 'single-throw' || scenario === 'single-store') remainingMsgFails = 1;
+      else if (scenario.startsWith('delayed-')) remainingMsgFails = 2;
+      else if (scenario === 'cont-team-err') failTeamCtx = true;
+      else remainingMsgFails = 99;
+
+      if (scenario === 'delayed-queued') {
+        h.busySessions.add(leadId);
+      }
+      if (scenario === 'delayed-unknown' || scenario === 'cont-unknown') {
+        const fin = h.team.captureLocalWorkerReport(sidM);
+        await fin(false, { delivered: false, deliveryUnknown: true });
+      } else if (scenario === 'delayed-rejected') {
+        const fin = h.team.captureLocalWorkerReport(sidM);
+        await fin(false, { delivered: false });
+      } else {
+        await h.explicitReportToLead({
+          workerSessionId: sidM,
+          workerId: widM,
+          leadSessionId: leadId,
+          message: `EXPLICIT_A_${scenario}`,
+        });
+      }
+
+      if (scenario.startsWith('delayed-')) {
+        remainingMsgFails = 0;
+      }
+      await h.completeTurn(sidM, `FINAL_A_${scenario}`);
+      if (scenario === 'delayed-queued') {
+        await h.completeTurn(leadId, 'drained');
+        await settleUntil(
+          () => (h.deliveredTurns.get(leadId) ?? []).some((t) => t.text.includes(`EXPLICIT_A_${scenario}`)),
+          'Lead drained queued explicit report',
+        );
+      }
+
+      const bRec = h.team.getWorkerPendingLeadAssignments(sidM).find((a) => a.assignmentId === idB);
+      expect(bRec?.status).toBe('active');
+      expect(h.coordinator.getQueueControlSnapshot(sidM).pendingQueue.some((it) => it.clientId === idB && it.held === true)).toBe(true);
+      const aRec = h.team.getWorkerPendingLeadAssignments(sidM).find((a) => a.assignmentId === idA);
+      const leadTexts = [
+        ...(h.deliveredTurns.get(leadId) ?? []).map((t) => t.text),
+        ...h.coordinator.getQueueControlSnapshot(leadId).pendingQueue.map((t) => t.text),
+      ];
+
+      if (scenario === 'single-throw' || scenario === 'single-store' || scenario === 'delayed-direct' || scenario === 'delayed-queued') {
+        expect(aRec?.status).toBe('settled');
+        expect(h.autoBridgeCalls).toHaveLength(0);
+        expect(leadTexts.filter((t) => t.includes(`EXPLICIT_A_${scenario}`))).toHaveLength(1);
+        expect(leadTexts.some((t) => t.includes(`FINAL_A_${scenario}`))).toBe(false);
+      } else if (scenario === 'delayed-unknown') {
+        expect(aRec?.status).toBe('delivery_unknown');
+        expect(h.autoBridgeCalls).toHaveLength(0);
+        expect(leadTexts.some((t) => t.includes(`FINAL_A_${scenario}`))).toBe(false);
+      } else if (scenario === 'delayed-rejected') {
+        expect(aRec?.status).toBe('settled');
+        expect(h.autoBridgeCalls).toHaveLength(1);
+        expect(h.autoBridgeCalls[0]!.message).toContain(`FINAL_A_${scenario}`);
+      } else if (scenario === 'cont-direct') {
+        expect(aRec?.status).toBe('reminded');
+        expect(h.autoBridgeCalls).toHaveLength(1);
+        expect(h.autoBridgeCalls[0]!.message).toContain('reminder');
+        expect(h.autoBridgeCalls[0]!.message).not.toContain(`FINAL_A_${scenario}`);
+        expect(leadTexts.filter((t) => t.includes(`EXPLICIT_A_${scenario}`))).toHaveLength(1);
+      } else if (scenario === 'cont-unknown') {
+        expect(aRec?.status).not.toBe('settled');
+        expect(h.autoBridgeCalls.length).toBeLessThanOrEqual(1);
+        expect(h.autoBridgeCalls.every((c) => c.message.includes('reminder') && !c.message.includes(`FINAL_A_${scenario}`))).toBe(true);
+      } else if (scenario === 'cont-team-err') {
+        expect(aRec?.status).not.toBe('settled');
+        expect(h.autoBridgeCalls).toHaveLength(0);
+        expect(leadTexts.some((t) => t.includes(`FINAL_A_${scenario}`))).toBe(false);
+      }
+    }
+
+    for (const mode of ['single', 'continuous'] as const) {
+      let remainingFails = 0;
+      const h = createDesktopPr4Harness({
+        onWrapTx: (args) => {
+          if (args.action === 'getMessagesByIds' && remainingFails > 0) {
+            remainingFails -= 1;
+            throw new Error(`Multi-turn A+B lookup failure (${mode})`);
+          }
+          return undefined;
+        },
+      });
+      disposers.push(() => h.dispose());
+      const teamId = `team-d405r3-ab-${mode}`;
+      const leadId = `lead-d405r3-ab-${mode}`;
+      const sidM = `sd5ab-m-${mode}`;
+      const sidP = `sd5ab-p-${mode}`;
+      const sidX = `sd5ab-x-${mode}`;
+      seedTeam(h.rawDb, teamId, leadId, [
+        { workerId: `wd5ab-m-${mode}`, sessionId: sidM, label: 'Main' },
+        { workerId: `wd5ab-p-${mode}`, sessionId: sidP, label: 'Peer1' },
+        { workerId: `wd5ab-x-${mode}`, sessionId: sidX, label: 'Peer2' },
+      ]);
+      await h.hub.setTeamLinks({
+        teamId,
+        actor: 'lead',
+        changes: [
+          { memberASessionId: sidM, memberBSessionId: sidP, action: 'connect' },
+          { memberASessionId: sidM, memberBSessionId: sidX, action: 'connect' },
+        ],
+      });
+
+      await h.team.sendToWorker({ callerLeadSessionId: leadId, targetSessionId: sidM, message: 'AB_TASK_A' });
+      const idA = (h.deliveredTurns.get(sidM) ?? []).at(-1)!.clientId;
+      const qA = await h.hub.sendPeerMessage({
+        senderSessionId: sidM,
+        recipientSessionId: sidP,
+        requestId: `d405ab-qa-${mode}`,
+        body: 'ASK_A',
+      });
+      if (!qA.ok) throw new Error('expected qA');
+      await h.completeTurn(sidM, 'WAIT_A');
+
+      await h.team.sendToWorker({ callerLeadSessionId: leadId, targetSessionId: sidM, message: 'AB_TASK_B' });
+      const idB = (h.deliveredTurns.get(sidM) ?? []).at(-1)!.clientId;
+      await h.hub.sendPeerMessage({
+        senderSessionId: sidP,
+        recipientSessionId: sidM,
+        requestId: `d405ab-ans-${mode}`,
+        messageKind: 'reply',
+        expectsReply: false,
+        replyToMessageIds: [qA.message.id],
+        delivery: 'steer',
+        body: 'ANS_A_INTO_B_TURN',
+      });
+      await h.completeTurn(sidP, 'replied');
+
+      remainingFails = mode === 'single' ? 1 : 99;
+      const qFollow = await h.hub.sendPeerMessage({
+        senderSessionId: sidM,
+        recipientSessionId: sidX,
+        requestId: `d405ab-follow-${mode}`,
+        body: 'FOLLOWUP_IN_AB',
+      });
+      if (mode === 'single') {
+        expect(qFollow.ok).toBe(true);
+        if (qFollow.ok) expect(qFollow.message.assignmentId).toBeNull();
+      } else {
+        expect(qFollow.ok).toBe(false);
+        if (!qFollow.ok) {
+          expect(qFollow.errorCode).toBe('ASSIGNMENT_LOOKUP_FAILED');
+          expect(qFollow.retryable).toBe(true);
+        }
+        expect(h.rawDb.prepare(`SELECT id FROM orca_team_messages WHERE request_id = ?`).get(`d405ab-follow-${mode}`)).toBeUndefined();
+      }
+
+      remainingFails = mode === 'single' ? 1 : 99;
+      await h.explicitReportToLead({
+        workerSessionId: sidM,
+        workerId: `wd5ab-m-${mode}`,
+        leadSessionId: leadId,
+        message: `EXPLICIT_IN_AB_${mode}`,
+      });
+      expect(h.team.getWorkerPendingLeadAssignments(sidM).find((a) => a.assignmentId === idB)?.status).toBe('active');
+      expect(h.team.getWorkerPendingLeadAssignments(sidM).find((a) => a.assignmentId === idA)?.status).toBe('waiting_peer');
+
+      await h.completeTurn(sidM, `FINAL_AB_${mode}`);
+      expect(h.team.getWorkerPendingLeadAssignments(sidM).find((a) => a.assignmentId === idB)?.status).toBe('reminded');
+      expect(h.team.getWorkerPendingLeadAssignments(sidM).find((a) => a.assignmentId === idA)?.status).toBe('reminded');
+      expect(h.autoBridgeCalls).toHaveLength(1);
+      expect(h.autoBridgeCalls[0]!.message).toContain('reminder');
+      expect(h.autoBridgeCalls[0]!.message).not.toContain(`FINAL_AB_${mode}`);
+    }
   });
 });

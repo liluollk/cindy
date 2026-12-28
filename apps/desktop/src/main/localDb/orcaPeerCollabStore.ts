@@ -433,7 +433,14 @@ export function createOrcaPeerCollabStore(
         messageIds: params.messageIds,
         ...(params.includeBody ? { includeBody: true } : {}),
       });
-      return res.ok && res.messages ? res.messages : [];
+      if (!res.ok || !Array.isArray(res.messages)) {
+        throw new Error(
+          res.ok
+            ? 'Failed to read Orca peer messages by IDs'
+            : (res.message || res.errorCode || 'Failed to read Orca peer messages by IDs'),
+        );
+      }
+      return res.messages;
     },
     listActivePeerCollabTeams: async () => {
       const res = await runTx({ action: 'listActivePeerCollabTeams' });

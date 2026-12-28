@@ -128,7 +128,10 @@ async function openRealHostOrcaEnv(opts = {}) {
     tx: async (opName, txArgs) => {
       if (opName === 'orcaPeerCollab.tx') {
         txLog.push(txArgs);
-        if (opts.onWrapTx) await opts.onWrapTx(txArgs);
+        if (opts.onWrapTx) {
+          const override = await opts.onWrapTx(txArgs);
+          if (override !== undefined) return override;
+        }
       }
       const res = await baseDbClient.tx(opName, txArgs);
       if (opName === 'orcaPeerCollab.tx' && txArgs?.action === 'listTeamPeerGraph' && res?.ok) {
@@ -3311,5 +3314,415 @@ test('4.05-N r2: Host explicit report after peer wait settles resumed A without 
     assert.equal(remTurn.text.includes('HOST_MULTI_FINAL_TEXT'), false);
     assert.equal(hMultiExp.team.getWorkerPendingLeadAssignments('sh5me-m').every((a) => a.status === 'reminded'), true);
     await hMultiExp.closeWithoutDelete();
+  });
+});
+
+test('4.02-N & 4.05-N r3: Host separates lookup failure (throw, store-error) from empty attribution across single/continuous failures, held B, and A-resumed + B-entered multi-assignment', async () => {
+  await withPeerCollabFlag(true, async () => {
+    for (const failMode of ['throw', 'store-error']) {
+      let remainingFails = 0;
+      const h = await openRealHostOrcaEnv({
+        onWrapTx: (args) => {
+          if (args.action === 'getMessagesByIds' && remainingFails > 0) {
+            remainingFails -= 1;
+            if (failMode === 'throw') throw new Error('Transient Host lookup failure');
+            return { ok: false, errorCode: 'STORE_READ_ERROR', message: 'Transient Host store failure' };
+          }
+          return undefined;
+        },
+      });
+      const teamId = `team-h402r3-${failMode}`;
+      const leadId = `lead-h402r3-${failMode}`;
+      const sidM = `sh3-m-${failMode}`;
+      const sidP = `sh3-p-${failMode}`;
+      const sidX = `sh3-x-${failMode}`;
+      seedTeam(h.rawDb, teamId, leadId, [
+        { workerId: `wh3-m-${failMode}`, sessionId: sidM, label: 'Main' },
+        { workerId: `wh3-p-${failMode}`, sessionId: sidP, label: 'Peer1' },
+        { workerId: `wh3-x-${failMode}`, sessionId: sidX, label: 'Peer2' },
+      ]);
+      await h.hub.setTeamLinks({
+        teamId,
+        actor: 'lead',
+        changes: [
+          { memberASessionId: sidM, memberBSessionId: sidP, action: 'connect' },
+          { memberASessionId: sidM, memberBSessionId: sidX, action: 'connect' },
+        ],
+      });
+
+      await h.team.sendToWorker({ callerLeadSessionId: leadId, targetSessionId: sidM, message: 'HOST_TASK_A_R3' });
+      await settleUntil(() => (h.deliveredTurns.get(sidM)?.length ?? 0) === 1, 'Main got TASK_A');
+      const idA = h.deliveredTurns.get(sidM)[0].clientId;
+      const q1 = await h.hub.sendPeerMessage({
+        senderSessionId: sidM,
+        recipientSessionId: sidP,
+        requestId: `h402r3-q1-${failMode}`,
+        body: 'HOST_ASK_P1',
+      });
+      assert.equal(q1.ok, true);
+      assert.equal(q1.message.assignmentId, idA);
+      await settleUntil(() => (h.deliveredTurns.get(sidP)?.length ?? 0) === 1, 'P1 got ask');
+      await h.finishTurn(sidM, 'HOST_WAIT_1');
+
+      await h.hub.sendPeerMessage({
+        senderSessionId: sidP,
+        recipientSessionId: sidM,
+        requestId: `h402r3-a1-${failMode}`,
+        messageKind: 'reply',
+        expectsReply: false,
+        replyToMessageIds: [q1.message.id],
+        body: 'HOST_ANS_P1',
+      });
+      await h.finishTurn(sidP, 'replied');
+      await settleUntil(() => (h.deliveredTurns.get(sidM)?.length ?? 0) === 2, 'Main resumed P1');
+
+      remainingFails = 1;
+      const q2 = await h.hub.sendPeerMessage({
+        senderSessionId: sidM,
+        recipientSessionId: sidX,
+        requestId: `h402r3-q2-${failMode}`,
+        body: 'HOST_FOLLOWUP_P2',
+      });
+      assert.equal(remainingFails, 0);
+      assert.equal(q2.ok, true, JSON.stringify(q2));
+      assert.equal(q2.message.assignmentId, idA);
+      assert.equal(
+        h.rawDb.prepare(`SELECT assignment_id FROM orca_team_messages WHERE id = ?`).get(q2.message.id)?.assignment_id,
+        idA,
+      );
+      await settleUntil(() => (h.deliveredTurns.get(sidX)?.length ?? 0) === 1, 'P2 got followup');
+      await h.finishTurn(sidM, 'HOST_WAIT_2_NOT_FINAL');
+      assert.equal((h.deliveredTurns.get(leadId) ?? []).length, 0);
+      assert.equal(h.team.getWorkerPendingLeadAssignments(sidM).find((a) => a.assignmentId === idA)?.status, 'waiting_peer');
+
+      await h.hub.sendPeerMessage({
+        senderSessionId: sidX,
+        recipientSessionId: sidM,
+        requestId: `h402r3-a2-${failMode}`,
+        messageKind: 'reply',
+        expectsReply: false,
+        replyToMessageIds: [q2.message.id],
+        body: 'HOST_ANS_P2',
+      });
+      await h.finishTurn(sidX, 'replied2');
+      await settleUntil(() => (h.deliveredTurns.get(sidM)?.length ?? 0) === 3, 'Main resumed P2');
+
+      remainingFails = 99;
+      const q3Fail = await h.hub.sendPeerMessage({
+        senderSessionId: sidM,
+        recipientSessionId: sidX,
+        requestId: `h402r3-q3-cont-${failMode}`,
+        body: 'HOST_CONT_FAIL_FOLLOWUP',
+      });
+      assert.equal(q3Fail.ok, false);
+      assert.equal(q3Fail.errorCode, 'ASSIGNMENT_LOOKUP_FAILED');
+      assert.equal(q3Fail.retryable, true);
+      assert.equal(
+        h.rawDb.prepare(`SELECT id FROM orca_team_messages WHERE request_id = ?`).get(`h402r3-q3-cont-${failMode}`),
+        undefined,
+      );
+      assert.equal(
+        (h.deliveredTurns.get(sidX) ?? []).filter((t) => t.text.includes('HOST_CONT_FAIL_FOLLOWUP')).length,
+        0,
+      );
+
+      remainingFails = 0;
+      const q3Retry = await h.hub.sendPeerMessage({
+        senderSessionId: sidM,
+        recipientSessionId: sidX,
+        requestId: `h402r3-q3-cont-${failMode}`,
+        body: 'HOST_CONT_FAIL_FOLLOWUP',
+      });
+      assert.equal(q3Retry.ok, true, JSON.stringify(q3Retry));
+      assert.equal(q3Retry.message.assignmentId, idA);
+      await settleUntil(() => (h.deliveredTurns.get(sidX)?.length ?? 0) === 2, 'P2 got retried followup');
+      await h.finishTurn(sidM, 'HOST_WAIT_3_NOT_FINAL');
+      assert.equal((h.deliveredTurns.get(leadId) ?? []).length, 0);
+
+      await h.hub.sendPeerMessage({
+        senderSessionId: sidX,
+        recipientSessionId: sidM,
+        requestId: `h402r3-a3-retry-${failMode}`,
+        messageKind: 'reply',
+        expectsReply: false,
+        replyToMessageIds: [q3Retry.message.id],
+        body: 'HOST_ANS_RETRY',
+      });
+      await h.finishTurn(sidX, 'repliedRetry');
+      await settleUntil(() => (h.deliveredTurns.get(sidM)?.length ?? 0) === 4, 'Main resumed retry');
+      await h.finishTurn(sidM, 'HOST_FINAL_A_R3');
+      await settleUntil(
+        () => (h.deliveredTurns.get(leadId) ?? []).some((t) => t.text.includes('HOST_FINAL_A_R3')),
+        'Lead got HOST_FINAL_A_R3',
+      );
+      const leadTurns = h.deliveredTurns.get(leadId) ?? [];
+      assert.equal(leadTurns.length, 1);
+      assert.equal(leadTurns[0].text.includes('HOST_WAIT_2_NOT_FINAL'), false);
+      assert.equal(h.team.getWorkerPendingLeadAssignments(sidM).find((a) => a.assignmentId === idA)?.status, 'settled');
+      await h.closeWithoutDelete();
+    }
+
+    for (const scenario of ['single-throw', 'single-store', 'delayed-direct', 'delayed-queued', 'delayed-unknown', 'delayed-rejected', 'cont-direct', 'cont-unknown']) {
+      let remainingFails = 0;
+      const h = await openRealHostOrcaEnv({
+        onWrapTx: (args) => {
+          if (args.action === 'getMessagesByIds' && remainingFails > 0) {
+            remainingFails -= 1;
+            if (scenario === 'single-store') {
+              return { ok: false, errorCode: 'STORE_READ_ERROR', message: 'Host store failure' };
+            }
+            throw new Error(`Host lookup failure (${scenario})`);
+          }
+          return undefined;
+        },
+      });
+      const teamId = `team-h405r3-${scenario}`;
+      const leadId = `lead-h405r3-${scenario}`;
+      const sidM = `sh5r3-m-${scenario}`;
+      const sidP = `sh5r3-p-${scenario}`;
+      const widM = `wh5r3-m-${scenario}`;
+      seedTeam(h.rawDb, teamId, leadId, [
+        { workerId: widM, sessionId: sidM, label: 'Main' },
+        { workerId: `wh5r3-p-${scenario}`, sessionId: sidP, label: 'Peer' },
+      ]);
+      await h.hub.setTeamLinks({
+        teamId,
+        actor: 'lead',
+        changes: [{ memberASessionId: sidM, memberBSessionId: sidP, action: 'connect' }],
+      });
+
+      await h.team.sendToWorker({ callerLeadSessionId: leadId, targetSessionId: sidM, message: 'HOST_TASK_A' });
+      await settleUntil(() => (h.deliveredTurns.get(sidM)?.length ?? 0) === 1, 'Main got TASK_A');
+      const idA = h.deliveredTurns.get(sidM)[0].clientId;
+      const q = await h.hub.sendPeerMessage({
+        senderSessionId: sidM,
+        recipientSessionId: sidP,
+        requestId: `h405r3-q-${scenario}`,
+        body: 'HOST_ASK_P',
+      });
+      assert.equal(q.ok, true);
+      await settleUntil(() => (h.deliveredTurns.get(sidP)?.length ?? 0) === 1, 'Peer got ask');
+      await h.finishTurn(sidM, 'HOST_WAIT_A');
+      await h.hub.sendPeerMessage({
+        senderSessionId: sidP,
+        recipientSessionId: sidM,
+        requestId: `h405r3-a-${scenario}`,
+        messageKind: 'reply',
+        expectsReply: false,
+        replyToMessageIds: [q.message.id],
+        body: 'HOST_ANS_P',
+      });
+      await h.finishTurn(sidP, 'replied');
+      await settleUntil(() => (h.deliveredTurns.get(sidM)?.length ?? 0) === 2, 'Main resumed A');
+
+      await h.team.sendToWorker({ callerLeadSessionId: leadId, targetSessionId: sidM, message: 'HOST_HELD_B' });
+      const idB = h.coordinator.getQueueControlSnapshot(sidM).pendingQueue.find((it) => it.text.includes('HOST_HELD_B'))?.clientId;
+      assert.ok(idB);
+      h.coordinator.hold(sidM, idB);
+
+      if (scenario === 'delayed-queued') {
+        await h.explicitReportToLead({
+          workerSessionId: sidP,
+          workerId: `wh5r3-p-${scenario}`,
+          leadSessionId: leadId,
+          message: 'BUSY_LEAD_OCCUPIER',
+        });
+        await settleUntil(() => h.maker.getSession(leadId)?.isTurnRunning() === true, 'Lead running busy');
+      }
+
+      if (scenario === 'single-throw' || scenario === 'single-store') remainingFails = 1;
+      else if (scenario.startsWith('delayed-')) remainingFails = 2;
+      else remainingFails = 99;
+
+      if (scenario === 'delayed-unknown' || scenario === 'cont-unknown') {
+        const fin = h.team.captureLocalWorkerReport(sidM);
+        await fin(false, { delivered: false, deliveryUnknown: true });
+      } else if (scenario === 'delayed-rejected') {
+        const fin = h.team.captureLocalWorkerReport(sidM);
+        await fin(false, { delivered: false });
+      } else {
+        await h.explicitReportToLead({
+          workerSessionId: sidM,
+          workerId: widM,
+          leadSessionId: leadId,
+          message: `HOST_EXPLICIT_A_${scenario}`,
+        });
+        if (scenario !== 'delayed-queued') {
+          await settleUntil(
+            () => (h.deliveredTurns.get(leadId) ?? []).some((t) => t.text.includes(`HOST_EXPLICIT_A_${scenario}`)),
+            `Lead received direct explicit (${scenario})`,
+          );
+        }
+      }
+
+      if (scenario.startsWith('delayed-')) {
+        remainingFails = 0;
+      }
+      await h.finishTurn(sidM, `HOST_FINAL_A_${scenario}`);
+      if (scenario === 'delayed-queued') {
+        const leadSess = h.maker.getSession(leadId);
+        if (leadSess?.isTurnRunning()) {
+          leadSess.emit({ type: 'text', source: 'claude-code', data: { text: 'done busy' } });
+          leadSess.emit({ type: 'done', source: 'claude-code' });
+        }
+        await settleUntil(
+          () => (h.deliveredTurns.get(leadId) ?? []).some((t) => t.text.includes(`HOST_EXPLICIT_A_${scenario}`)),
+          'Lead drained queued explicit',
+        );
+      } else if (scenario === 'cont-direct') {
+        await settleUntil(
+          () =>
+            (h.deliveredTurns.get(leadId) ?? []).some((t) => t.text.includes('reminder'))
+            || h.coordinator.hasQueuedItemWhere(leadId, (it) => it.clientId.startsWith('orca-ab-multi:')),
+          'Conservative reminder emitted for cont-direct',
+        );
+      } else if (scenario === 'delayed-rejected') {
+        await settleUntil(
+          () => (h.deliveredTurns.get(leadId) ?? []).some((t) => t.text.includes(`HOST_FINAL_A_${scenario}`)),
+          'Lead got rejected fallback',
+        );
+      }
+
+      const bRec = h.team.getWorkerPendingLeadAssignments(sidM).find((a) => a.assignmentId === idB);
+      assert.equal(bRec?.status, 'active');
+      assert.equal(
+        h.coordinator.getQueueControlSnapshot(sidM).pendingQueue.some((it) => it.clientId === idB && it.held === true),
+        true,
+      );
+      const aRec = h.team.getWorkerPendingLeadAssignments(sidM).find((a) => a.assignmentId === idA);
+      const leadTexts = [
+        ...(h.deliveredTurns.get(leadId) ?? []).map((t) => t.text),
+        ...h.coordinator.getQueueControlSnapshot(leadId).pendingQueue.map((t) => t.text),
+      ];
+
+      if (scenario === 'single-throw' || scenario === 'single-store' || scenario === 'delayed-direct' || scenario === 'delayed-queued') {
+        assert.equal(aRec?.status, 'settled');
+        assert.equal(leadTexts.filter((t) => t.includes(`HOST_EXPLICIT_A_${scenario}`)).length, 1);
+        assert.equal(leadTexts.some((t) => t.includes(`HOST_FINAL_A_${scenario}`)), false);
+      } else if (scenario === 'delayed-unknown') {
+        assert.equal(aRec?.status, 'delivery_unknown');
+        assert.equal(leadTexts.some((t) => t.includes(`HOST_FINAL_A_${scenario}`)), false);
+      } else if (scenario === 'delayed-rejected') {
+        assert.equal(aRec?.status, 'settled');
+        assert.equal(leadTexts.filter((t) => t.includes(`HOST_FINAL_A_${scenario}`)).length, 1);
+      } else if (scenario === 'cont-direct') {
+        assert.equal(aRec?.status, 'reminded');
+        assert.equal(leadTexts.filter((t) => t.includes(`HOST_EXPLICIT_A_${scenario}`)).length, 1);
+        assert.equal(leadTexts.filter((t) => t.includes('reminder')).length, 1);
+        assert.equal(leadTexts.some((t) => t.includes(`HOST_FINAL_A_${scenario}`)), false);
+      } else if (scenario === 'cont-unknown') {
+        assert.notEqual(aRec?.status, 'settled');
+        assert.equal(leadTexts.some((t) => t.includes(`HOST_FINAL_A_${scenario}`)), false);
+        assert.equal(leadTexts.filter((t) => t.includes('reminder')).length <= 1, true);
+      }
+      await h.closeWithoutDelete();
+    }
+
+    for (const mode of ['single', 'continuous']) {
+      let remainingFails = 0;
+      const h = await openRealHostOrcaEnv({
+        onWrapTx: (args) => {
+          if (args.action === 'getMessagesByIds' && remainingFails > 0) {
+            remainingFails -= 1;
+            throw new Error(`Host multi A+B lookup failure (${mode})`);
+          }
+          return undefined;
+        },
+      });
+      const teamId = `team-h405r3-ab-${mode}`;
+      const leadId = `lead-h405r3-ab-${mode}`;
+      const sidM = `sh5ab-m-${mode}`;
+      const sidP = `sh5ab-p-${mode}`;
+      const sidX = `sh5ab-x-${mode}`;
+      seedTeam(h.rawDb, teamId, leadId, [
+        { workerId: `wh5ab-m-${mode}`, sessionId: sidM, label: 'Main' },
+        { workerId: `wh5ab-p-${mode}`, sessionId: sidP, label: 'Peer1' },
+        { workerId: `wh5ab-x-${mode}`, sessionId: sidX, label: 'Peer2' },
+      ]);
+      await h.hub.setTeamLinks({
+        teamId,
+        actor: 'lead',
+        changes: [
+          { memberASessionId: sidM, memberBSessionId: sidP, action: 'connect' },
+          { memberASessionId: sidM, memberBSessionId: sidX, action: 'connect' },
+        ],
+      });
+
+      await h.team.sendToWorker({ callerLeadSessionId: leadId, targetSessionId: sidM, message: 'HOST_AB_A' });
+      await settleUntil(() => (h.deliveredTurns.get(sidM)?.length ?? 0) === 1, 'Main got AB_A');
+      const idA = h.deliveredTurns.get(sidM)[0].clientId;
+      const qA = await h.hub.sendPeerMessage({
+        senderSessionId: sidM,
+        recipientSessionId: sidP,
+        requestId: `h405ab-qa-${mode}`,
+        body: 'HOST_ASK_A',
+      });
+      assert.equal(qA.ok, true);
+      await settleUntil(() => (h.deliveredTurns.get(sidP)?.length ?? 0) === 1, 'P1 got ask');
+      await h.finishTurn(sidM, 'WAIT_A');
+
+      await h.team.sendToWorker({ callerLeadSessionId: leadId, targetSessionId: sidM, message: 'HOST_AB_B' });
+      await settleUntil(() => (h.deliveredTurns.get(sidM)?.length ?? 0) === 2, 'Main got AB_B');
+      const idB = h.deliveredTurns.get(sidM)[1].clientId;
+      await h.hub.sendPeerMessage({
+        senderSessionId: sidP,
+        recipientSessionId: sidM,
+        requestId: `h405ab-ans-${mode}`,
+        messageKind: 'reply',
+        expectsReply: false,
+        replyToMessageIds: [qA.message.id],
+        delivery: 'steer',
+        body: 'HOST_ANS_A_INTO_B_TURN',
+      });
+      await h.finishTurn(sidP, 'replied');
+      await settleUntil(() => (h.steeredTurns.get(sidM)?.length ?? 0) === 1, 'Main steered ANS_A into B turn');
+
+      remainingFails = mode === 'single' ? 1 : 99;
+      const qFollow = await h.hub.sendPeerMessage({
+        senderSessionId: sidM,
+        recipientSessionId: sidX,
+        requestId: `h405ab-follow-${mode}`,
+        body: 'HOST_FOLLOWUP_IN_AB',
+      });
+      if (mode === 'single') {
+        assert.equal(qFollow.ok, true);
+        assert.equal(qFollow.message.assignmentId, null);
+      } else {
+        assert.equal(qFollow.ok, false);
+        assert.equal(qFollow.errorCode, 'ASSIGNMENT_LOOKUP_FAILED');
+        assert.equal(qFollow.retryable, true);
+        assert.equal(
+          h.rawDb.prepare(`SELECT id FROM orca_team_messages WHERE request_id = ?`).get(`h405ab-follow-${mode}`),
+          undefined,
+        );
+      }
+
+      remainingFails = mode === 'single' ? 1 : 99;
+      await h.explicitReportToLead({
+        workerSessionId: sidM,
+        workerId: `wh5ab-m-${mode}`,
+        leadSessionId: leadId,
+        message: `HOST_EXPLICIT_IN_AB_${mode}`,
+      });
+      assert.equal(h.team.getWorkerPendingLeadAssignments(sidM).find((a) => a.assignmentId === idB)?.status, 'active');
+      assert.equal(h.team.getWorkerPendingLeadAssignments(sidM).find((a) => a.assignmentId === idA)?.status, 'waiting_peer');
+
+      await h.finishTurn(sidM, `HOST_FINAL_AB_${mode}`);
+      await settleUntil(
+        () =>
+          (h.deliveredTurns.get(leadId) ?? []).some((t) => t.text.includes('reminder'))
+          || h.coordinator.hasQueuedItemWhere(leadId, (it) => it.clientId.startsWith('orca-ab-multi:')),
+        'Reminder emitted for A+B multi turn',
+      );
+      const leadTexts = [
+        ...(h.deliveredTurns.get(leadId) ?? []).map((t) => t.text),
+        ...h.coordinator.getQueueControlSnapshot(leadId).pendingQueue.map((t) => t.text),
+      ];
+      assert.equal(h.team.getWorkerPendingLeadAssignments(sidM).find((a) => a.assignmentId === idB)?.status, 'reminded');
+      assert.equal(h.team.getWorkerPendingLeadAssignments(sidM).find((a) => a.assignmentId === idA)?.status, 'reminded');
+      assert.equal(leadTexts.filter((t) => t.includes('reminder')).length, 1);
+      assert.equal(leadTexts.some((t) => t.includes(`HOST_FINAL_AB_${mode}`)), false);
+      await h.closeWithoutDelete();
+    }
   });
 });

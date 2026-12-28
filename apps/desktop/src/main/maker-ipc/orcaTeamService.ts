@@ -702,6 +702,15 @@ export function createOrcaTeamService(deps: OrcaTeamServiceDeps): OrcaTeamServic
   const peerLeadReportUncertain = new Map<string, Set<string>>();
   const peerLeadErrorSettled = new Map<string, Set<string>>();
   const peerSessionReportsInFlight = new Map<string, Set<Promise<void>>>();
+  const peerUnresolvedExplicitReports = new Map<
+    string,
+    Array<{
+      capturedDelivered: ActiveTurnDeliveredSnapshot;
+      sessionInstanceId: string | null;
+      vendorTurnGeneration: number | null;
+      kind: 'confirmed' | 'unknown';
+    }>
+  >();
   const peerBridgedTurns = new Map<string, Set<string>>();
   const peerCapturedText = new Map<string, string>();
 
@@ -2573,6 +2582,66 @@ export function createOrcaTeamService(deps: OrcaTeamServiceDeps): OrcaTeamServic
       || '(no output captured)';
 
     const snap = capture.deliveredTurn;
+    const turnInstanceId = snap?.sessionInstanceId ?? null;
+    const turnGeneration = snap?.vendorTurnGeneration ?? capture.turnGeneration ?? null;
+    const retainedAll = peerUnresolvedExplicitReports.get(params.sessionId) ?? [];
+    const matchedRetained: typeof retainedAll = [];
+    const remainingRetained: typeof retainedAll = [];
+    for (const entry of retainedAll) {
+      const instanceMatches =
+        entry.sessionInstanceId === null
+        || turnInstanceId === null
+        || entry.sessionInstanceId === turnInstanceId;
+      const generationMatches =
+        entry.vendorTurnGeneration === null
+        || turnGeneration === null
+        || entry.vendorTurnGeneration === turnGeneration;
+      if (instanceMatches && generationMatches) {
+        matchedRetained.push(entry);
+      } else if (
+        !instanceMatches
+        || (
+          entry.vendorTurnGeneration !== null
+          && turnGeneration !== null
+          && entry.vendorTurnGeneration > turnGeneration
+        )
+      ) {
+        remainingRetained.push(entry);
+      }
+    }
+    if (remainingRetained.length > 0) {
+      peerUnresolvedExplicitReports.set(params.sessionId, remainingRetained);
+    } else {
+      peerUnresolvedExplicitReports.delete(params.sessionId);
+    }
+    let hasStillUnresolvedExplicitReport = false;
+    const recheckSettlements: Array<{ assignmentId: string; kind: 'confirmed' | 'unknown' }> = [];
+    for (const entry of matchedRetained) {
+      const recheck = await peerHub
+        .resolveTurnLeadAssignments({
+          sessionId: params.sessionId,
+          deliveredTurn: entry.capturedDelivered,
+          maxAttempts: 2,
+        })
+        .catch(() => ({
+          provenanceComplete: false,
+          lookupFailed: true,
+          enteredLeadAssignmentIds: [],
+          resumedLeadAssignmentIds: [],
+          participatingLeadAssignmentIds: [],
+        }));
+      if (recheck.lookupFailed) {
+        hasStillUnresolvedExplicitReport = true;
+        continue;
+      }
+      if (recheck.provenanceComplete && recheck.participatingLeadAssignmentIds.length === 1) {
+        recheckSettlements.push({
+          assignmentId: recheck.participatingLeadAssignmentIds[0]!,
+          kind: entry.kind,
+        });
+      }
+    }
+
     const inputKey =
       snap?.inputs.map((entry) => `${entry.delivery}:${entry.clientId}`).join('|')
       || params.sourceMessageClientId
@@ -2580,14 +2649,24 @@ export function createOrcaTeamService(deps: OrcaTeamServiceDeps): OrcaTeamServic
       || 'none';
     const turnKey = `${snap?.sessionInstanceId ?? ''}:${snap?.vendorTurnGeneration ?? capture.turnGeneration ?? ''}:${inputKey}`;
 
-    const peerEval = await peerHub.evaluateWorkerTurnPeerState({
-      sessionId: params.sessionId,
-      deliveredTurn: snap,
-      finalText,
-      status: params.status,
-      turnKey,
-    });
-    if (!peerEval.enabled) return false;
+    let peerEval;
+    try {
+      peerEval = await peerHub.evaluateWorkerTurnPeerState({
+        sessionId: params.sessionId,
+        deliveredTurn: snap,
+        finalText,
+        status: params.status,
+        turnKey,
+      });
+    } catch (err) {
+      deps.log.warn('orca peer turn evaluation failed', {
+        sessionId: params.sessionId,
+        err: err instanceof Error ? err.message : String(err),
+      });
+      if (hasStillUnresolvedExplicitReport) return true;
+      throw err;
+    }
+    if (!peerEval.enabled) return hasStillUnresolvedExplicitReport;
 
     const fromTurn = [...new Set([
       ...peerEval.enteredLeadAssignmentIds,
@@ -2616,6 +2695,20 @@ export function createOrcaTeamService(deps: OrcaTeamServiceDeps): OrcaTeamServic
       if (bridgedSet?.has(turnKey)) {
         alreadyBridged = true;
         return;
+      }
+      for (const settlement of recheckSettlements) {
+        const rec = ensurePeerLeadAssignment(params.sessionId, {
+          assignmentId: settlement.assignmentId,
+          workerId: link.workerId,
+          leadSessionId: link.leadSessionId,
+        });
+        if (settlement.kind === 'confirmed') {
+          rec.status = 'settled';
+          peerLeadErrorSettled.get(params.sessionId)?.delete(settlement.assignmentId);
+        } else if (rec.status !== 'settled') {
+          rec.status = 'delivery_unknown';
+          markPeerLeadReportUncertain(params.sessionId, settlement.assignmentId);
+        }
       }
       const retryOriginIds = new Set(
         (snap?.inputs ?? [])
@@ -2691,6 +2784,7 @@ export function createOrcaTeamService(deps: OrcaTeamServiceDeps): OrcaTeamServic
       participatingIds.length === 1
       && readyUnsettled.length === 1
       && snap?.provenanceComplete !== false
+      && !hasStillUnresolvedExplicitReport
     ) {
       const target = readyUnsettled[0]!;
       const report = params.status === 'error'
@@ -2753,15 +2847,20 @@ export function createOrcaTeamService(deps: OrcaTeamServiceDeps): OrcaTeamServic
       (id) => peerLeadAssignments.get(params.sessionId)?.get(id)?.status === 'waiting_peer',
     );
     const reminder =
-      snap?.provenanceComplete === false && participatingIds.length === 1
-        ? `[Auto-bridged reminder: Worker ${link.workerId} ended a turn with incomplete input provenance without an explicit assignment report]\n\n` +
-          `Unreported assignments in this turn (not marked completed): ${readyIds.join(', ')}.` +
+      hasStillUnresolvedExplicitReport
+        ? `[Auto-bridged reminder: Worker ${link.workerId} ended a turn after sending an explicit report whose assignment attribution could not be verified]\n\n` +
+          `Unverified assignments in this turn (not marked completed): ${readyIds.join(', ')}.` +
           (waitingIds.length > 0 ? `\nAssignments still waiting on peers: ${waitingIds.join(', ')}.` : '') +
           `\nPlease inspect Worker output or request an explicit assignment report before marking it complete.`
-        : `[Auto-bridged reminder: Worker ${link.workerId} ended a shared turn covering multiple assignments without explicit per-assignment reports]\n\n` +
-          `Unreported assignments in this turn (not marked completed): ${readyIds.join(', ')}.` +
-          (waitingIds.length > 0 ? `\nAssignments still waiting on peers: ${waitingIds.join(', ')}.` : '') +
-          `\nPlease inspect Worker output or request explicit per-assignment reports before marking them complete.`;
+        : snap?.provenanceComplete === false && participatingIds.length === 1
+          ? `[Auto-bridged reminder: Worker ${link.workerId} ended a turn with incomplete input provenance without an explicit assignment report]\n\n` +
+            `Unreported assignments in this turn (not marked completed): ${readyIds.join(', ')}.` +
+            (waitingIds.length > 0 ? `\nAssignments still waiting on peers: ${waitingIds.join(', ')}.` : '') +
+            `\nPlease inspect Worker output or request an explicit assignment report before marking it complete.`
+          : `[Auto-bridged reminder: Worker ${link.workerId} ended a shared turn covering multiple assignments without explicit per-assignment reports]\n\n` +
+            `Unreported assignments in this turn (not marked completed): ${readyIds.join(', ')}.` +
+            (waitingIds.length > 0 ? `\nAssignments still waiting on peers: ${waitingIds.join(', ')}.` : '') +
+            `\nPlease inspect Worker output or request explicit per-assignment reports before marking them complete.`;
     const reportClientId = hashAutoBridgeId(
       'orca-ab-multi',
       `${params.sessionId}|${readyIds.join(',')}|${turnKey}`,
@@ -2849,6 +2948,7 @@ export function createOrcaTeamService(deps: OrcaTeamServiceDeps): OrcaTeamServic
       peerLeadReportUncertain.delete(sessionId);
       peerLeadErrorSettled.delete(sessionId);
       peerBridgedTurns.delete(sessionId);
+      peerUnresolvedExplicitReports.delete(sessionId);
       peerCapturedText.delete(sessionId);
     },
     forgetSessionMemoryState(sessionId) {
@@ -2884,6 +2984,14 @@ export function createOrcaTeamService(deps: OrcaTeamServiceDeps): OrcaTeamServic
             ...(generation !== undefined ? { vendorTurnGeneration: generation } : {}),
           }) ?? null)
         : null;
+      const capturedInstanceId =
+        capturedDelivered?.sessionInstanceId
+        ?? (runtime && 'instanceId' in runtime && typeof runtime.instanceId === 'string'
+          ? runtime.instanceId
+          : null);
+      const capturedTurnGeneration =
+        capturedDelivered?.vendorTurnGeneration
+        ?? (typeof generation === 'number' ? generation : null);
       const explicitTargetIds = opts?.assignmentIds?.length
         ? [...new Set(opts.assignmentIds.filter(Boolean))]
         : opts?.assignmentId
@@ -2891,10 +2999,19 @@ export function createOrcaTeamService(deps: OrcaTeamServiceDeps): OrcaTeamServic
           : [];
       const attributionPromise =
         peerHub && explicitTargetIds.length === 0 && capturedDelivered
-          ? peerHub.resolveTurnLeadAssignments({
-              sessionId,
-              deliveredTurn: capturedDelivered,
-            }).catch(() => null)
+          ? peerHub
+              .resolveTurnLeadAssignments({
+                sessionId,
+                deliveredTurn: capturedDelivered,
+                maxAttempts: 2,
+              })
+              .catch(() => ({
+                provenanceComplete: false,
+                lookupFailed: true,
+                enteredLeadAssignmentIds: [],
+                resumedLeadAssignmentIds: [],
+                participatingLeadAssignmentIds: [],
+              }))
           : null;
 
       let release!: () => void;
@@ -2927,18 +3044,30 @@ export function createOrcaTeamService(deps: OrcaTeamServiceDeps): OrcaTeamServic
                 ? [receipt.assignmentId]
                 : [];
             const resolvedAttribution = attributionPromise ? await attributionPromise : null;
-            const turnAttributedIds = resolvedAttribution
-              ? resolvedAttribution.participatingLeadAssignmentIds
-              : resolveEnteredLeadAssignmentIds(capturedDelivered?.inputs ?? []);
-            const turnProvenanceComplete = resolvedAttribution
-              ? resolvedAttribution.provenanceComplete
-              : Boolean(capturedDelivered?.provenanceComplete);
+            const lookupUnresolved =
+              receiptIds.length === 0
+              && explicitTargetIds.length === 0
+              && Boolean(capturedDelivered)
+              && Boolean(resolvedAttribution?.lookupFailed);
+            if (lookupUnresolved && capturedDelivered) {
+              const list = peerUnresolvedExplicitReports.get(sessionId) ?? [];
+              list.push({
+                capturedDelivered,
+                sessionInstanceId: capturedInstanceId,
+                vendorTurnGeneration: capturedTurnGeneration,
+                kind: isConfirmedReceipt ? 'confirmed' : 'unknown',
+              });
+              peerUnresolvedExplicitReports.set(sessionId, list);
+            }
             const targetIds = receiptIds.length > 0
               ? receiptIds
               : explicitTargetIds.length > 0
                 ? explicitTargetIds
-                : turnProvenanceComplete && turnAttributedIds.length === 1
-                  ? turnAttributedIds
+                : resolvedAttribution
+                  && !resolvedAttribution.lookupFailed
+                  && resolvedAttribution.provenanceComplete
+                  && resolvedAttribution.participatingLeadAssignmentIds.length === 1
+                  ? resolvedAttribution.participatingLeadAssignmentIds
                   : [];
             if (targetIds.length > 0) {
               const existingMap = peerLeadAssignments.get(sessionId);
