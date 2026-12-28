@@ -10,6 +10,7 @@ import { ORCA_AUTO_BRIDGE_FAILURE_MARKER } from '@cindy/maker-shared/message-sen
 import { isOrcaPeerDeliveryItem, type AgentInputQueuedMessage } from '../../shared/agentInputQueue.js';
 import {
   isLeadAuthoredOrcaQueueItem,
+  resolveEnteredLeadAssignmentIds,
   resolvePrimaryLeadAssignmentClientId,
   type ActiveTurnDeliveredSnapshot,
 } from './orcaTurnAttribution.js';
@@ -698,6 +699,8 @@ export function findFocusTargetWorker<
 export function createOrcaTeamService(deps: OrcaTeamServiceDeps): OrcaTeamService {
   const autoBridge = new Map<string, AutoBridgeState>();
   const peerLeadAssignments = new Map<string, Map<string, PeerLeadAssignmentSnapshot>>();
+  const peerLeadReportUncertain = new Map<string, Set<string>>();
+  const peerLeadErrorSettled = new Map<string, Set<string>>();
   const peerSessionReportsInFlight = new Map<string, Set<Promise<void>>>();
   const peerBridgedTurns = new Map<string, Set<string>>();
   const peerCapturedText = new Map<string, string>();
@@ -710,6 +713,37 @@ export function createOrcaTeamService(deps: OrcaTeamServiceDeps): OrcaTeamServic
   function hashAutoBridgeId(prefix: string, seed: string): string {
     const digest = createHash('sha256').update(seed).digest('hex').slice(0, 20);
     return `${prefix}:${digest}`;
+  }
+
+  function markPeerLeadReportUncertain(sessionId: string, assignmentId: string): void {
+    let set = peerLeadReportUncertain.get(sessionId);
+    if (!set) {
+      set = new Set();
+      peerLeadReportUncertain.set(sessionId, set);
+    }
+    set.add(assignmentId);
+  }
+
+  function isPeerLeadReportUncertain(sessionId: string, assignmentId: string): boolean {
+    return peerLeadReportUncertain.get(sessionId)?.has(assignmentId) === true;
+  }
+
+  function dropPeerLeadAssignment(sessionId: string, assignmentId: string): void {
+    const map = peerLeadAssignments.get(sessionId);
+    if (map) {
+      map.delete(assignmentId);
+      if (map.size === 0) peerLeadAssignments.delete(sessionId);
+    }
+    const uncertainSet = peerLeadReportUncertain.get(sessionId);
+    if (uncertainSet) {
+      uncertainSet.delete(assignmentId);
+      if (uncertainSet.size === 0) peerLeadReportUncertain.delete(sessionId);
+    }
+    const errSet = peerLeadErrorSettled.get(sessionId);
+    if (errSet) {
+      errSet.delete(assignmentId);
+      if (errSet.size === 0) peerLeadErrorSettled.delete(sessionId);
+    }
   }
 
   function ensurePeerLeadAssignment(
@@ -1533,7 +1567,7 @@ export function createOrcaTeamService(deps: OrcaTeamServiceDeps): OrcaTeamServic
       if (result.mode === 'dispatched') {
         await commitAccepted();
       }
-      if (getActivePeerCollabHub() && result.clientId) {
+      if (getActivePeerCollabHub() && result.clientId && result.mode !== 'steered') {
         ensurePeerLeadAssignment(target.sessionId, {
           assignmentId: result.clientId,
           workerId: target.id,
@@ -2112,6 +2146,24 @@ export function createOrcaTeamService(deps: OrcaTeamServiceDeps): OrcaTeamServic
         authorizeOrcaQueueItem(entry, params.queuedMessageId, ownQueue, params.callerLeadSessionId),
     });
     if (!controlled.ok) return mapWorkerQueueControlFailure(controlled, ownQueue);
+    if (!ownQueue && controlled.delivery === 'steered' && getActivePeerCollabHub()) {
+      const activeSnap = deps.getActiveTurnDeliveredInputs?.(target.sessionId) ?? null;
+      const activeLeadIds = resolveEnteredLeadAssignmentIds(activeSnap?.inputs ?? []);
+      const existingMap = peerLeadAssignments.get(target.sessionId);
+      const hasOtherOpenLead =
+        activeLeadIds.some((id) => id !== params.queuedMessageId)
+        || Boolean(
+          existingMap
+          && [...existingMap.values()].some(
+            (rec) =>
+              rec.assignmentId !== params.queuedMessageId
+              && (rec.status === 'active' || rec.status === 'waiting_peer'),
+          ),
+        );
+      if (hasOtherOpenLead) {
+        dropPeerLeadAssignment(target.sessionId, params.queuedMessageId);
+      }
+    }
     deps.log.info('orca queued message steer requested', {
       targetSessionId: target.sessionId,
       ownQueue,
@@ -2257,6 +2309,14 @@ export function createOrcaTeamService(deps: OrcaTeamServiceDeps): OrcaTeamServic
     });
     if (!controlled.ok) return mapWorkerQueueControlFailure(controlled);
     dropLeadDispatchFact(params.callerLeadSessionId, params.queuedMessageId);
+    dropPeerLeadAssignment(found.worker.sessionId, params.queuedMessageId);
+    if (
+      getActivePeerCollabHub()
+      && !hasOpenPeerLeadAssignmentForWorker(found.worker.sessionId)
+      && !deps.getLiveSession(found.worker.sessionId)?.isTurnRunning?.()
+    ) {
+      deletePendingReport(found.worker.sessionId);
+    }
     deps.log.info('orca lead cancelled queued worker message', {
       workerId: found.worker.id,
       workerSessionId: found.worker.sessionId,
@@ -2358,6 +2418,7 @@ export function createOrcaTeamService(deps: OrcaTeamServiceDeps): OrcaTeamServic
     }
     for (const id of params.queuedMessageIds.slice(1)) {
       dropLeadDispatchFact(params.callerLeadSessionId, id);
+      dropPeerLeadAssignment(found.worker.sessionId, id);
     }
     deps.log.info('orca lead merged queued worker messages', {
       workerId: found.worker.id,
@@ -2449,6 +2510,301 @@ export function createOrcaTeamService(deps: OrcaTeamServiceDeps): OrcaTeamServic
     }
   }
 
+  async function handlePeerCollabWorkerTerminalTurn(input: {
+    peerHub: Pick<OrcaPeerCollabHub, 'isEnabled' | 'evaluateWorkerTurnPeerState'>;
+    params: WorkerTerminalTurnParams;
+    capture: WorkerTerminalTurnCapture;
+    link: OrcaWorkerLinkSnapshot;
+    manualInterruptOwnership: OrcaManualInterruptSnapshot | null;
+    ownsRuntime: () => boolean;
+  }): Promise<boolean> {
+    const { peerHub, params, capture, link, manualInterruptOwnership, ownsRuntime } = input;
+    for (;;) {
+      const peerInFlight = peerSessionReportsInFlight.get(params.sessionId);
+      const legacyInFlight = autoBridge.get(params.sessionId)?.reportsInFlight;
+      const pendingWaits = [
+        ...(peerInFlight ? [...peerInFlight] : []),
+        ...(legacyInFlight ? [...legacyInFlight] : []),
+      ];
+      if (pendingWaits.length === 0) break;
+      await Promise.all(pendingWaits);
+    }
+
+    let peerManualSuppressed = false;
+    await withWorkerTransition(link.workerId, async () => {
+      const workers = await deps.listWorkersByLead(link.leadSessionId);
+      const worker = workers.find((item) => item.id === link.workerId);
+      if (!worker) {
+        clearRuntimeState(params.sessionId);
+        return;
+      }
+      if (manualInterruptOwnership) {
+        await deps.markWorkerIdle(link.workerId);
+        deps.broadcastOrcaWorkerChanged(link.leadSessionId);
+        clearRuntimeState(params.sessionId);
+        peerManualSuppressed = true;
+        return;
+      }
+      if (ownsRuntime() && worker.status === 'running') {
+        await deps.updateWorkerStatus(link.workerId, params.status);
+        deps.broadcastOrcaWorkerChanged(link.leadSessionId);
+      }
+    });
+    if (peerManualSuppressed && manualInterruptOwnership) {
+      deps.log.info('worker manual interrupt: suppressed auto-bridge', {
+        workerId: link.workerId,
+        leadSessionId: link.leadSessionId,
+        sessionId: params.sessionId,
+        reason: manualInterruptOwnership.reason,
+        status: params.status,
+      });
+      return true;
+    }
+
+    const capturedFallbackText =
+      peerCapturedText.get(params.sessionId)?.trim()
+      || autoBridge.get(params.sessionId)?.capturedText.trim()
+      || '';
+    peerCapturedText.delete(params.sessionId);
+    const finalText =
+      params.finalText.trim()
+      || capturedFallbackText
+      || params.diagnostic?.trim()
+      || '(no output captured)';
+
+    const snap = capture.deliveredTurn;
+    const inputKey =
+      snap?.inputs.map((entry) => `${entry.delivery}:${entry.clientId}`).join('|')
+      || params.sourceMessageClientId
+      || capture.sourceMessageClientId
+      || 'none';
+    const turnKey = `${snap?.sessionInstanceId ?? ''}:${snap?.vendorTurnGeneration ?? capture.turnGeneration ?? ''}:${inputKey}`;
+
+    const peerEval = await peerHub.evaluateWorkerTurnPeerState({
+      sessionId: params.sessionId,
+      deliveredTurn: snap,
+      finalText,
+      status: params.status,
+      turnKey,
+    });
+    if (!peerEval.enabled) return false;
+
+    const fromTurn = [...new Set([
+      ...peerEval.enteredLeadAssignmentIds,
+      ...peerEval.resumedLeadAssignmentIds,
+    ])];
+    const fallbackAssignmentId = params.sourceMessageClientId ?? capture.sourceMessageClientId;
+    const participatingIds = snap
+      ? fromTurn
+      : fromTurn.length > 0
+        ? fromTurn
+        : fallbackAssignmentId
+          ? [fallbackAssignmentId]
+          : (() => {
+              const existingMap = peerLeadAssignments.get(params.sessionId);
+              if (!existingMap) return [];
+              const activeOnly = [...existingMap.values()]
+                .filter((rec) => rec.status === 'active')
+                .map((rec) => rec.assignmentId);
+              return activeOnly.length === 1 ? activeOnly : [];
+            })();
+
+    let readyUnsettled: PeerLeadAssignmentSnapshot[] = [];
+    let alreadyBridged = false;
+    await withWorkerTransition(link.workerId, async () => {
+      const bridgedSet = peerBridgedTurns.get(params.sessionId);
+      if (bridgedSet?.has(turnKey)) {
+        alreadyBridged = true;
+        return;
+      }
+      const retryOriginIds = new Set(
+        (snap?.inputs ?? [])
+          .filter((entry) => entry.sourceKind === 'orca-lead' && Boolean(entry.retrySourceClientId))
+          .map((entry) => entry.retrySourceClientId as string),
+      );
+      for (const assignmentId of participatingIds) {
+        const rec = ensurePeerLeadAssignment(params.sessionId, {
+          assignmentId,
+          workerId: link.workerId,
+          leadSessionId: link.leadSessionId,
+        });
+        if (
+          rec.status === 'settled'
+          && params.status === 'done'
+          && retryOriginIds.has(assignmentId)
+          && peerLeadErrorSettled.get(params.sessionId)?.has(assignmentId)
+        ) {
+          rec.status = 'active';
+          peerLeadErrorSettled.get(params.sessionId)?.delete(assignmentId);
+        }
+        if (
+          rec.status === 'settled'
+          || rec.status === 'reminded'
+          || (rec.status === 'delivery_unknown' && isPeerLeadReportUncertain(params.sessionId, assignmentId))
+        ) {
+          continue;
+        }
+        const isUncertain =
+          peerEval.uncertainLeadAssignmentIds.includes(assignmentId)
+          || (participatingIds.length === 1 && peerEval.uncertainLeadAssignmentIds.includes('__default__'));
+        const isWaiting =
+          peerEval.waitingLeadAssignmentIds.includes(assignmentId)
+          || (participatingIds.length === 1 && peerEval.waitingLeadAssignmentIds.includes('__default__'));
+        if (isUncertain) {
+          rec.status = 'delivery_unknown';
+        } else if (isWaiting) {
+          rec.status = 'waiting_peer';
+        } else if (rec.status === 'waiting_peer' || rec.status === 'delivery_unknown') {
+          rec.status = 'active';
+        }
+      }
+      const map = peerLeadAssignments.get(params.sessionId);
+      if (map) {
+        for (const rec of map.values()) {
+          if (rec.status !== 'active' && rec.status !== 'delivery_unknown') continue;
+          if (rec.status === 'delivery_unknown' && isPeerLeadReportUncertain(params.sessionId, rec.assignmentId)) {
+            continue;
+          }
+          if (peerEval.uncertainLeadAssignmentIds.includes(rec.assignmentId)) {
+            rec.status = 'delivery_unknown';
+          } else if (peerEval.waitingLeadAssignmentIds.includes(rec.assignmentId)) {
+            rec.status = 'waiting_peer';
+          }
+        }
+      }
+      readyUnsettled = participatingIds
+        .map((id) => map?.get(id))
+        .filter((rec): rec is PeerLeadAssignmentSnapshot => rec !== undefined && rec.status === 'active');
+      if (readyUnsettled.length === 0 && !hasOpenPeerLeadAssignmentForWorker(params.sessionId)) {
+        deletePendingReport(params.sessionId);
+      }
+    });
+
+    if (alreadyBridged || readyUnsettled.length === 0) return true;
+
+    const markTurnBridged = () => {
+      let bridgedSet = peerBridgedTurns.get(params.sessionId);
+      if (!bridgedSet) {
+        bridgedSet = new Set();
+        peerBridgedTurns.set(params.sessionId, bridgedSet);
+      }
+      bridgedSet.add(turnKey);
+    };
+
+    if (participatingIds.length === 1 && readyUnsettled.length === 1) {
+      const target = readyUnsettled[0]!;
+      const report = params.status === 'error'
+        ? `${ORCA_AUTO_BRIDGE_FAILURE_HEADER}\n\n${finalText}\n\n${buildWorkerFailureRecoveryNote(params.sessionId)}`
+        : `[Auto-bridged: worker 已完成，系统自动回传结果]\n\n${finalText}`;
+      const reportClientId = hashAutoBridgeId(
+        'orca-ab',
+        `${params.sessionId}|${target.assignmentId}|${turnKey}`,
+      );
+      let accepted = false;
+      let deliveryUnknown = false;
+      try {
+        const delivery = await deps.sendAutoBridgeToLead(
+          link.leadSessionId,
+          report,
+          link.workerId,
+          params.remoteReport,
+          reportClientId,
+          target.assignmentId,
+        );
+        accepted = delivery.accepted;
+        deliveryUnknown = delivery.deliveryUnknown === true;
+      } catch (err) {
+        deps.log.warn('orca auto-bridge failed', {
+          sessionId: params.sessionId,
+          err: err instanceof Error ? err.message : String(err),
+        });
+      }
+      await withWorkerTransition(link.workerId, async () => {
+        const currentRec = peerLeadAssignments.get(params.sessionId)?.get(target.assignmentId);
+        if (accepted) {
+          if (currentRec && currentRec.status !== 'settled') currentRec.status = 'settled';
+          if (params.status === 'error') {
+            let errSet = peerLeadErrorSettled.get(params.sessionId);
+            if (!errSet) {
+              errSet = new Set();
+              peerLeadErrorSettled.set(params.sessionId, errSet);
+            }
+            errSet.add(target.assignmentId);
+          } else {
+            peerLeadErrorSettled.get(params.sessionId)?.delete(target.assignmentId);
+          }
+          markTurnBridged();
+        } else if (deliveryUnknown) {
+          if (currentRec && currentRec.status !== 'settled') {
+            currentRec.status = 'delivery_unknown';
+            markPeerLeadReportUncertain(params.sessionId, target.assignmentId);
+          }
+          markTurnBridged();
+        }
+        if (!hasOpenPeerLeadAssignmentForWorker(params.sessionId)) {
+          deletePendingReport(params.sessionId);
+        }
+      });
+      return true;
+    }
+
+    const readyIds = readyUnsettled.map((rec) => rec.assignmentId);
+    const waitingIds = participatingIds.filter(
+      (id) => peerLeadAssignments.get(params.sessionId)?.get(id)?.status === 'waiting_peer',
+    );
+    const reminder =
+      `[Auto-bridged reminder: Worker ${link.workerId} ended a shared turn covering multiple assignments without explicit per-assignment reports]\n\n` +
+      `Unreported assignments in this turn (not marked completed): ${readyIds.join(', ')}.` +
+      (waitingIds.length > 0 ? `\nAssignments still waiting on peers: ${waitingIds.join(', ')}.` : '') +
+      `\nPlease inspect Worker output or request explicit per-assignment reports before marking them complete.`;
+    const reportClientId = hashAutoBridgeId(
+      'orca-ab-multi',
+      `${params.sessionId}|${readyIds.join(',')}|${turnKey}`,
+    );
+    let accepted = false;
+    let deliveryUnknown = false;
+    try {
+      const delivery = await deps.sendAutoBridgeToLead(
+        link.leadSessionId,
+        reminder,
+        link.workerId,
+        params.remoteReport,
+        reportClientId,
+        readyIds[0],
+      );
+      accepted = delivery.accepted;
+      deliveryUnknown = delivery.deliveryUnknown === true;
+    } catch (err) {
+      deps.log.warn('orca shared-turn auto-bridge reminder failed', {
+        sessionId: params.sessionId,
+        err: err instanceof Error ? err.message : String(err),
+      });
+    }
+    await withWorkerTransition(link.workerId, async () => {
+      const map = peerLeadAssignments.get(params.sessionId);
+      if (accepted) {
+        for (const id of readyIds) {
+          const currentRec = map?.get(id);
+          if (currentRec && currentRec.status === 'active') currentRec.status = 'reminded';
+        }
+        markTurnBridged();
+      } else if (deliveryUnknown) {
+        for (const id of readyIds) {
+          const currentRec = map?.get(id);
+          if (currentRec && currentRec.status === 'active') {
+            currentRec.status = 'delivery_unknown';
+            markPeerLeadReportUncertain(params.sessionId, id);
+          }
+        }
+        markTurnBridged();
+      }
+      if (!hasOpenPeerLeadAssignmentForWorker(params.sessionId)) {
+        deletePendingReport(params.sessionId);
+      }
+    });
+    return true;
+  }
+
   return {
     dispatchWorkerTask,
     sendToWorker,
@@ -2485,6 +2841,8 @@ export function createOrcaTeamService(deps: OrcaTeamServiceDeps): OrcaTeamServic
     clearAutoBridgeState(sessionId) {
       clearRuntimeState(sessionId);
       peerLeadAssignments.delete(sessionId);
+      peerLeadReportUncertain.delete(sessionId);
+      peerLeadErrorSettled.delete(sessionId);
       peerBridgedTurns.delete(sessionId);
       peerCapturedText.delete(sessionId);
     },
@@ -2525,13 +2883,7 @@ export function createOrcaTeamService(deps: OrcaTeamServiceDeps): OrcaTeamServic
         : opts?.assignmentId
           ? [opts.assignmentId]
           : [];
-      const deliveredLeadIds = [
-        ...new Set(
-          (capturedDelivered?.inputs ?? [])
-            .filter((entry) => entry.sourceKind === 'orca-lead')
-            .map((entry) => entry.orcaPeer?.assignmentId ?? entry.clientId),
-        ),
-      ];
+      const deliveredLeadIds = resolveEnteredLeadAssignmentIds(capturedDelivered?.inputs ?? []);
       const activeOnlyIds = (() => {
         const map = peerLeadAssignments.get(sessionId);
         if (!map) return [];
@@ -2592,7 +2944,10 @@ export function createOrcaTeamService(deps: OrcaTeamServiceDeps): OrcaTeamServic
                 if (isConfirmedReceipt) {
                   if (isExplicitMultiSafe) rec.status = 'settled';
                 } else if (isUnknownReceipt) {
-                  if (rec.status !== 'settled') rec.status = 'delivery_unknown';
+                  if (rec.status !== 'settled') {
+                    rec.status = 'delivery_unknown';
+                    markPeerLeadReportUncertain(sessionId, assignmentId);
+                  }
                 }
               }
             }
@@ -2743,253 +3098,15 @@ export function createOrcaTeamService(deps: OrcaTeamServiceDeps): OrcaTeamServic
 
       const peerHub = getActivePeerCollabHub();
       if (peerHub) {
-        for (;;) {
-          const peerInFlight = peerSessionReportsInFlight.get(params.sessionId);
-          const legacyInFlight = autoBridge.get(params.sessionId)?.reportsInFlight;
-          const pendingWaits = [
-            ...(peerInFlight ? [...peerInFlight] : []),
-            ...(legacyInFlight ? [...legacyInFlight] : []),
-          ];
-          if (pendingWaits.length === 0) break;
-          await Promise.all(pendingWaits);
-        }
-
-        let peerManualSuppressed = false;
-        await withWorkerTransition(link.workerId, async () => {
-          const workers = await deps.listWorkersByLead(link.leadSessionId);
-          const worker = workers.find((item) => item.id === link.workerId);
-          if (!worker) {
-            clearRuntimeState(params.sessionId);
-            return;
-          }
-          if (manualInterruptOwnership) {
-            await deps.markWorkerIdle(link.workerId);
-            deps.broadcastOrcaWorkerChanged(link.leadSessionId);
-            clearRuntimeState(params.sessionId);
-            peerManualSuppressed = true;
-            return;
-          }
-          if (ownsRuntime() && worker.status === 'running') {
-            await deps.updateWorkerStatus(link.workerId, params.status);
-            deps.broadcastOrcaWorkerChanged(link.leadSessionId);
-          }
+        const handled = await handlePeerCollabWorkerTerminalTurn({
+          peerHub,
+          params,
+          capture,
+          link,
+          manualInterruptOwnership,
+          ownsRuntime,
         });
-        if (peerManualSuppressed && manualInterruptOwnership) {
-          deps.log.info('worker manual interrupt: suppressed auto-bridge', {
-            workerId: link.workerId,
-            leadSessionId: link.leadSessionId,
-            sessionId: params.sessionId,
-            reason: manualInterruptOwnership.reason,
-            status: params.status,
-          });
-          return;
-        }
-
-        const capturedFallbackText =
-          peerCapturedText.get(params.sessionId)?.trim()
-          || autoBridge.get(params.sessionId)?.capturedText.trim()
-          || '';
-        peerCapturedText.delete(params.sessionId);
-        const finalText =
-          params.finalText.trim()
-          || capturedFallbackText
-          || params.diagnostic?.trim()
-          || '(no output captured)';
-
-        const snap = capture.deliveredTurn;
-        const inputKey =
-          snap?.inputs.map((entry) => `${entry.delivery}:${entry.clientId}`).join('|')
-          || params.sourceMessageClientId
-          || capture.sourceMessageClientId
-          || 'none';
-        const turnKey = `${snap?.sessionInstanceId ?? ''}:${snap?.vendorTurnGeneration ?? capture.turnGeneration ?? ''}:${inputKey}`;
-
-        const peerEval = await peerHub.evaluateWorkerTurnPeerState({
-          sessionId: params.sessionId,
-          deliveredTurn: snap,
-          finalText,
-          status: params.status,
-          turnKey,
-        });
-        if (peerEval.enabled) {
-          const fromTurn = [...new Set([
-            ...peerEval.enteredLeadAssignmentIds,
-            ...peerEval.resumedLeadAssignmentIds,
-          ])];
-          const fallbackAssignmentId = params.sourceMessageClientId ?? capture.sourceMessageClientId;
-          const participatingIds = snap
-            ? fromTurn
-            : fromTurn.length > 0
-              ? fromTurn
-              : fallbackAssignmentId
-                ? [fallbackAssignmentId]
-                : (() => {
-                    const existingMap = peerLeadAssignments.get(params.sessionId);
-                    if (!existingMap) return [];
-                    const activeOnly = [...existingMap.values()]
-                      .filter((rec) => rec.status === 'active')
-                      .map((rec) => rec.assignmentId);
-                    return activeOnly.length === 1 ? activeOnly : [];
-                  })();
-
-          let readyUnsettled: PeerLeadAssignmentSnapshot[] = [];
-          let alreadyBridged = false;
-          await withWorkerTransition(link.workerId, async () => {
-            const bridgedSet = peerBridgedTurns.get(params.sessionId);
-            if (bridgedSet?.has(turnKey)) {
-              alreadyBridged = true;
-              return;
-            }
-            for (const assignmentId of participatingIds) {
-              const rec = ensurePeerLeadAssignment(params.sessionId, {
-                assignmentId,
-                workerId: link.workerId,
-                leadSessionId: link.leadSessionId,
-              });
-              if (rec.status === 'settled' || rec.status === 'reminded' || rec.status === 'delivery_unknown') {
-                continue;
-              }
-              const isUncertain =
-                peerEval.uncertainLeadAssignmentIds.includes(assignmentId)
-                || (participatingIds.length === 1 && peerEval.uncertainLeadAssignmentIds.includes('__default__'));
-              const isWaiting =
-                peerEval.waitingLeadAssignmentIds.includes(assignmentId)
-                || (participatingIds.length === 1 && peerEval.waitingLeadAssignmentIds.includes('__default__'));
-              if (isUncertain) {
-                rec.status = 'delivery_unknown';
-              } else if (isWaiting) {
-                rec.status = 'waiting_peer';
-              } else if (rec.status === 'waiting_peer') {
-                rec.status = 'active';
-              }
-            }
-            const map = peerLeadAssignments.get(params.sessionId);
-            if (map) {
-              for (const rec of map.values()) {
-                if (rec.status !== 'active') continue;
-                if (peerEval.uncertainLeadAssignmentIds.includes(rec.assignmentId)) {
-                  rec.status = 'delivery_unknown';
-                } else if (peerEval.waitingLeadAssignmentIds.includes(rec.assignmentId)) {
-                  rec.status = 'waiting_peer';
-                }
-              }
-            }
-            readyUnsettled = participatingIds
-              .map((id) => map?.get(id))
-              .filter((rec): rec is PeerLeadAssignmentSnapshot => rec !== undefined && rec.status === 'active');
-            if (readyUnsettled.length === 0 && !hasOpenPeerLeadAssignmentForWorker(params.sessionId)) {
-              deletePendingReport(params.sessionId);
-            }
-          });
-
-          if (alreadyBridged || readyUnsettled.length === 0) return;
-
-          const markTurnBridged = () => {
-            let bridgedSet = peerBridgedTurns.get(params.sessionId);
-            if (!bridgedSet) {
-              bridgedSet = new Set();
-              peerBridgedTurns.set(params.sessionId, bridgedSet);
-            }
-            bridgedSet.add(turnKey);
-          };
-
-          if (participatingIds.length === 1 && readyUnsettled.length === 1) {
-            const target = readyUnsettled[0]!;
-            const report = params.status === 'error'
-              ? `${ORCA_AUTO_BRIDGE_FAILURE_HEADER}\n\n${finalText}\n\n${buildWorkerFailureRecoveryNote(params.sessionId)}`
-              : `[Auto-bridged: worker 已完成，系统自动回传结果]\n\n${finalText}`;
-            const reportClientId = hashAutoBridgeId(
-              'orca-ab',
-              `${params.sessionId}|${target.assignmentId}|${turnKey}`,
-            );
-            let accepted = false;
-            let deliveryUnknown = false;
-            try {
-              const delivery = await deps.sendAutoBridgeToLead(
-                link.leadSessionId,
-                report,
-                link.workerId,
-                params.remoteReport,
-                reportClientId,
-                target.assignmentId,
-              );
-              accepted = delivery.accepted;
-              deliveryUnknown = delivery.deliveryUnknown === true;
-            } catch (err) {
-              deps.log.warn('orca auto-bridge failed', {
-                sessionId: params.sessionId,
-                err: err instanceof Error ? err.message : String(err),
-              });
-            }
-            await withWorkerTransition(link.workerId, async () => {
-              const currentRec = peerLeadAssignments.get(params.sessionId)?.get(target.assignmentId);
-              if (accepted) {
-                if (currentRec && currentRec.status !== 'settled') currentRec.status = 'settled';
-                markTurnBridged();
-              } else if (deliveryUnknown) {
-                if (currentRec && currentRec.status !== 'settled') currentRec.status = 'delivery_unknown';
-                markTurnBridged();
-              }
-              if (!hasOpenPeerLeadAssignmentForWorker(params.sessionId)) {
-                deletePendingReport(params.sessionId);
-              }
-            });
-            return;
-          }
-
-          const readyIds = readyUnsettled.map((rec) => rec.assignmentId);
-          const waitingIds = participatingIds.filter(
-            (id) => peerLeadAssignments.get(params.sessionId)?.get(id)?.status === 'waiting_peer',
-          );
-          const reminder =
-            `[Auto-bridged reminder: Worker ${link.workerId} ended a shared turn covering multiple assignments without explicit per-assignment reports]\n\n` +
-            `Unreported assignments in this turn (not marked completed): ${readyIds.join(', ')}.` +
-            (waitingIds.length > 0 ? `\nAssignments still waiting on peers: ${waitingIds.join(', ')}.` : '') +
-            `\nPlease inspect Worker output or request explicit per-assignment reports before marking them complete.`;
-          const reportClientId = hashAutoBridgeId(
-            'orca-ab-multi',
-            `${params.sessionId}|${readyIds.join(',')}|${turnKey}`,
-          );
-          let accepted = false;
-          let deliveryUnknown = false;
-          try {
-            const delivery = await deps.sendAutoBridgeToLead(
-              link.leadSessionId,
-              reminder,
-              link.workerId,
-              params.remoteReport,
-              reportClientId,
-              readyIds[0],
-            );
-            accepted = delivery.accepted;
-            deliveryUnknown = delivery.deliveryUnknown === true;
-          } catch (err) {
-            deps.log.warn('orca shared-turn auto-bridge reminder failed', {
-              sessionId: params.sessionId,
-              err: err instanceof Error ? err.message : String(err),
-            });
-          }
-          await withWorkerTransition(link.workerId, async () => {
-            const map = peerLeadAssignments.get(params.sessionId);
-            if (accepted) {
-              for (const id of readyIds) {
-                const currentRec = map?.get(id);
-                if (currentRec && currentRec.status === 'active') currentRec.status = 'reminded';
-              }
-              markTurnBridged();
-            } else if (deliveryUnknown) {
-              for (const id of readyIds) {
-                const currentRec = map?.get(id);
-                if (currentRec && currentRec.status === 'active') currentRec.status = 'delivery_unknown';
-              }
-              markTurnBridged();
-            }
-            if (!hasOpenPeerLeadAssignmentForWorker(params.sessionId)) {
-              deletePendingReport(params.sessionId);
-            }
-          });
-          return;
-        }
+        if (handled) return;
       }
 
       let retryAcknowledgeDone = false;

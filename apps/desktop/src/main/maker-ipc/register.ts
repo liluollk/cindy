@@ -21990,7 +21990,7 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
         source: params.targetRole === 'lead' ? 'worker' : 'lead',
         senderLabel: params.senderLabel,
         ...(params.senderSessionId ? { senderSessionId: params.senderSessionId } : {}),
-        followUpEvent: { agentText: params.agentText },
+        followUpEvent: { agentText: params.agentText, preserveTools: true },
         meta: {
           source: 'maker-ipc/orca-peer-collab-notice',
           context: params.context,

@@ -527,6 +527,7 @@ export function createInputQueue(deps) {
     let rollover = null;
     const productTurn = createHostProductTurn({ getBoundSession: id => executor.boundSession(id),
       getOrcaTeam: () => deps.getOrca?.()?.team,
+      isPeerCollabEnabled: () => deps.getOrca?.()?.peerCollabHub?.isEnabled() === true,
       touchActivity: deps.touchSessionActivity, log });
     const modelGroupInputs = new WeakMap();
     const sshInputs = new WeakMap();

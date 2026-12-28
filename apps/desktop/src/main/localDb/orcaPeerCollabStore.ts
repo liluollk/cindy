@@ -143,6 +143,7 @@ export interface OrcaPeerCollabStore {
   listPendingVoidNotices(params?: {
     teamId?: string;
     limit?: number;
+    afterCursor?: { createdAt: number; id: string };
   }): Promise<OrcaTeamMessageRecord[]>;
   voidPendingForMember(params: {
     teamId: string;
@@ -180,10 +181,19 @@ export interface OrcaPeerCollabStore {
   }>;
   listTeamPeerGraph(params: {
     teamId: string;
+    mode?: 'full' | 'wait' | 'review';
+    includeMessageIds?: string[];
+    excludeNoticeClientIds?: string[];
   }): Promise<{
     links: OrcaTeamLinkRecord[];
     messages: OrcaTeamMessageRecord[];
+    closedByNoticeQuestionIds?: string[];
   }>;
+  getMessagesByIds(params: {
+    teamId: string;
+    messageIds: string[];
+    includeBody?: boolean;
+  }): Promise<OrcaTeamMessageRecord[]>;
   listActivePeerCollabTeams(): Promise<string[]>;
   voidPendingForTeam(params: {
     teamId: string;
@@ -339,6 +349,7 @@ export function createOrcaPeerCollabStore(
         action: 'listPendingVoidNotices',
         ...(params?.teamId ? { teamId: params.teamId } : {}),
         ...(params?.limit !== undefined ? { limit: params.limit } : {}),
+        ...(params?.afterCursor ? { afterCursor: params.afterCursor } : {}),
       });
       return res.ok && res.messages ? res.messages : [];
     },
@@ -402,13 +413,27 @@ export function createOrcaPeerCollabStore(
       const res = await runTx({
         action: 'listTeamPeerGraph',
         teamId: params.teamId,
+        ...(params.mode ? { mode: params.mode } : {}),
+        ...(params.includeMessageIds?.length ? { includeMessageIds: params.includeMessageIds } : {}),
+        ...(params.excludeNoticeClientIds?.length ? { excludeNoticeClientIds: params.excludeNoticeClientIds } : {}),
       });
       return res.ok
         ? {
             links: res.links ?? [],
             messages: res.messages ?? [],
+            ...(res.closedByNoticeQuestionIds ? { closedByNoticeQuestionIds: res.closedByNoticeQuestionIds } : {}),
           }
         : { links: [], messages: [] };
+    },
+    getMessagesByIds: async (params) => {
+      if (params.messageIds.length === 0) return [];
+      const res = await runTx({
+        action: 'getMessagesByIds',
+        teamId: params.teamId,
+        messageIds: params.messageIds,
+        ...(params.includeBody ? { includeBody: true } : {}),
+      });
+      return res.ok && res.messages ? res.messages : [];
     },
     listActivePeerCollabTeams: async () => {
       const res = await runTx({ action: 'listActivePeerCollabTeams' });

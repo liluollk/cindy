@@ -181,6 +181,7 @@ export type OrcaPeerCollabTxArgs =
       action: 'listPendingVoidNotices';
       teamId?: string;
       limit?: number;
+      afterCursor?: { createdAt: number; id: string };
     }
   | {
       action: 'voidPendingForMember';
@@ -220,6 +221,15 @@ export type OrcaPeerCollabTxArgs =
   | {
       action: 'listTeamPeerGraph';
       teamId: string;
+      mode?: 'full' | 'wait' | 'review';
+      includeMessageIds?: string[];
+      excludeNoticeClientIds?: string[];
+    }
+  | {
+      action: 'getMessagesByIds';
+      teamId: string;
+      messageIds: string[];
+      includeBody?: boolean;
     }
   | {
       action: 'listActivePeerCollabTeams';
@@ -258,6 +268,7 @@ export type OrcaPeerCollabTxResult =
       messages?: OrcaTeamMessageRecord[];
       adoptedMessages?: OrcaTeamMessageRecord[];
       correctionsByAdoptedId?: Record<string, OrcaTeamMessageRecord[]>;
+      closedByNoticeQuestionIds?: string[];
       teamIds?: string[];
     }
   | {
@@ -1092,8 +1103,19 @@ export function runOrcaPeerCollabTransaction(
       }
       if (unmergedRows.length > 0) {
         const baselineExpectsReply = Number(row.expects_reply);
+        const baselineAssignmentId = typeof row.assignment_id === 'string' ? row.assignment_id.trim() : '';
         const rowsToCheck = [row, ...unmergedRows];
         for (const r of rowsToCheck) {
+          const rowAssignmentId = typeof r.assignment_id === 'string' ? r.assignment_id.trim() : '';
+          if (rowAssignmentId !== baselineAssignmentId) {
+            return {
+              ok: false,
+              errorCode: 'INDEPENDENT_ASSIGNMENT',
+              action: 'discard',
+              message: 'Messages from different assignments cannot be merged',
+              record: toMessageRecord(row),
+            };
+          }
           const refs = parseReferences(r.references_json);
           if (
             r.message_kind === 'reply'
@@ -1106,15 +1128,6 @@ export function runOrcaPeerCollabTransaction(
               errorCode: 'SPECIAL_MESSAGE_KIND',
               action: 'discard',
               message: 'Replies and corrections cannot be merged',
-              record: toMessageRecord(row),
-            };
-          }
-          if (typeof r.assignment_id === 'string' && r.assignment_id.trim().length > 0) {
-            return {
-              ok: false,
-              errorCode: 'INDEPENDENT_ASSIGNMENT',
-              action: 'discard',
-              message: 'Independent assignments cannot be merged',
               record: toMessageRecord(row),
             };
           }
@@ -1350,6 +1363,7 @@ export function runOrcaPeerCollabTransaction(
       }
 
       const baselineExpectsReply = Number(survivor.expects_reply);
+      const baselineAssignmentId = typeof survivor.assignment_id === 'string' ? survivor.assignment_id.trim() : '';
       for (let i = 0; i < allRows.length; i += 1) {
         const r = allRows[i]!;
         if (r.sender_session_id !== args.callerSessionId || r.recipient_session_id !== survivor.recipient_session_id) {
@@ -1357,6 +1371,10 @@ export function runOrcaPeerCollabTransaction(
         }
         if (Number(r.link_epoch) !== activeEpoch) {
           return { ok: false, errorCode: 'LINK_EPOCH_MISMATCH', message: 'All merged messages must match current active link epoch' };
+        }
+        const rowAssignmentId = typeof r.assignment_id === 'string' ? r.assignment_id.trim() : '';
+        if (rowAssignmentId !== baselineAssignmentId) {
+          return { ok: false, errorCode: 'INDEPENDENT_ASSIGNMENT', message: 'Messages from different assignments cannot be merged' };
         }
         const refs = parseReferences(r.references_json);
         if (
@@ -1366,9 +1384,6 @@ export function runOrcaPeerCollabTransaction(
           || Boolean(refs?.correctsMessageId)
         ) {
           return { ok: false, errorCode: 'SPECIAL_MESSAGE_KIND', message: 'Replies and corrections cannot be merged' };
-        }
-        if (typeof r.assignment_id === 'string' && r.assignment_id.trim().length > 0) {
-          return { ok: false, errorCode: 'INDEPENDENT_ASSIGNMENT', message: 'Independent assignments cannot be merged' };
         }
         if (Number(r.expects_reply) !== baselineExpectsReply) {
           return { ok: false, errorCode: 'EXPECTS_REPLY_MISMATCH', message: 'Merged messages must agree on expectsReply' };
@@ -1435,23 +1450,47 @@ export function runOrcaPeerCollabTransaction(
 
   if (args.action === 'listPendingVoidNotices') {
     const limit = typeof args.limit === 'number' && args.limit > 0 ? Math.min(Math.floor(args.limit), 500) : 200;
-    const rows = args.teamId
-      ? (db
-          .prepare(
-            `SELECT * FROM orca_team_messages
-             WHERE team_id = ? AND channel_kind = 'peer'
-               AND delivery_status = 'voided_disconnected' AND void_notified_at IS NULL
-             ORDER BY created_at ASC, rowid ASC LIMIT ?`,
-          )
-          .all(args.teamId, limit) as Record<string, unknown>[])
-      : (db
-          .prepare(
-            `SELECT * FROM orca_team_messages
-             WHERE channel_kind = 'peer'
-               AND delivery_status = 'voided_disconnected' AND void_notified_at IS NULL
-             ORDER BY created_at ASC, rowid ASC LIMIT ?`,
-          )
-          .all(limit) as Record<string, unknown>[]);
+    const cursor = args.afterCursor;
+    let rows: Record<string, unknown>[];
+    if (args.teamId && cursor) {
+      rows = db
+        .prepare(
+          `SELECT * FROM orca_team_messages
+           WHERE team_id = ? AND channel_kind = 'peer'
+             AND delivery_status = 'voided_disconnected' AND void_notified_at IS NULL
+             AND (created_at > ? OR (created_at = ? AND id > ?))
+           ORDER BY created_at ASC, id ASC LIMIT ?`,
+        )
+        .all(args.teamId, cursor.createdAt, cursor.createdAt, cursor.id, limit) as Record<string, unknown>[];
+    } else if (args.teamId) {
+      rows = db
+        .prepare(
+          `SELECT * FROM orca_team_messages
+           WHERE team_id = ? AND channel_kind = 'peer'
+             AND delivery_status = 'voided_disconnected' AND void_notified_at IS NULL
+           ORDER BY created_at ASC, id ASC LIMIT ?`,
+        )
+        .all(args.teamId, limit) as Record<string, unknown>[];
+    } else if (cursor) {
+      rows = db
+        .prepare(
+          `SELECT * FROM orca_team_messages
+           WHERE channel_kind = 'peer'
+             AND delivery_status = 'voided_disconnected' AND void_notified_at IS NULL
+             AND (created_at > ? OR (created_at = ? AND id > ?))
+           ORDER BY created_at ASC, id ASC LIMIT ?`,
+        )
+        .all(cursor.createdAt, cursor.createdAt, cursor.id, limit) as Record<string, unknown>[];
+    } else {
+      rows = db
+        .prepare(
+          `SELECT * FROM orca_team_messages
+           WHERE channel_kind = 'peer'
+             AND delivery_status = 'voided_disconnected' AND void_notified_at IS NULL
+           ORDER BY created_at ASC, id ASC LIMIT ?`,
+        )
+        .all(limit) as Record<string, unknown>[];
+    }
     return { ok: true, messages: rows.map(toMessageRecord) };
   }
 
@@ -1610,12 +1649,269 @@ export function runOrcaPeerCollabTransaction(
     };
   }
 
+  if (args.action === 'getMessagesByIds') {
+    const ids = normalizeIdList(args.messageIds);
+    if (ids.length === 0) {
+      return { ok: true, messages: [] };
+    }
+    const bodyColumn = args.includeBody === true ? 'body' : "'' AS body";
+    const rows = db
+      .prepare(
+        `WITH requested(id) AS (SELECT value FROM json_each(?)),
+         direct_rows AS (
+           SELECT id, merged_into_message_id, references_json
+           FROM orca_team_messages
+           WHERE team_id = ? AND id IN (SELECT id FROM requested)
+         ),
+         needed(id) AS (
+           SELECT id FROM direct_rows
+           UNION
+           SELECT merged_into_message_id FROM direct_rows WHERE merged_into_message_id IS NOT NULL
+           UNION
+           SELECT je.value
+           FROM direct_rows d
+           JOIN json_each(d.references_json, '$.replyToMessageIds') je
+           WHERE d.references_json IS NOT NULL
+         ),
+         resolved_needed(id) AS (
+           SELECT id FROM needed
+           UNION
+           SELECT m.merged_into_message_id
+           FROM orca_team_messages m
+           WHERE m.team_id = ? AND m.id IN (SELECT id FROM needed) AND m.merged_into_message_id IS NOT NULL
+         )
+         SELECT
+           id, team_id, sender_session_id, recipient_session_id, request_id, channel_kind,
+           link_epoch, message_kind, expects_reply, references_json, assignment_id,
+           ${bodyColumn}, delivery_mode, delivery_status, merged_into_message_id,
+           error_code, error_message, void_notified_at, revision, created_at, updated_at
+         FROM orca_team_messages
+         WHERE team_id = ? AND id IN (SELECT id FROM resolved_needed)
+         ORDER BY created_at ASC, rowid ASC`,
+      )
+      .all(JSON.stringify(ids), args.teamId, args.teamId, args.teamId) as Record<string, unknown>[];
+    return {
+      ok: true,
+      messages: rows.map(toMessageRecord),
+    };
+  }
+
   if (args.action === 'listTeamPeerGraph') {
+    const mode = args.mode ?? 'full';
     const linkRows = db
       .prepare(
         `SELECT * FROM orca_team_links WHERE team_id = ? ORDER BY created_at ASC, rowid ASC`,
       )
       .all(args.teamId) as Record<string, unknown>[];
+
+    if (mode === 'review') {
+      const messageRows = db
+        .prepare(
+          `SELECT
+             id, team_id, sender_session_id, recipient_session_id, request_id, channel_kind,
+             link_epoch, message_kind, expects_reply, references_json, assignment_id,
+             CASE WHEN channel_kind = 'lead_report' OR message_kind = 'correction' THEN body ELSE '' END AS body,
+             delivery_mode, delivery_status, merged_into_message_id,
+             error_code, error_message, void_notified_at, revision, created_at, updated_at
+           FROM orca_team_messages
+           WHERE team_id = ?
+             AND (
+               channel_kind = 'lead_report'
+               OR (channel_kind = 'peer' AND message_kind = 'correction' AND references_json IS NOT NULL)
+               OR merged_into_message_id IS NOT NULL
+             )
+           ORDER BY created_at ASC, rowid ASC`,
+        )
+        .all(args.teamId) as Record<string, unknown>[];
+      return {
+        ok: true,
+        links: linkRows.map(toLinkRecord),
+        messages: messageRows.map(toMessageRecord),
+      };
+    }
+
+    if (mode === 'wait') {
+      const closurePrefixes = [
+        'orca-peer-noreply:',
+        'orca-peer-archived:',
+        'orca-peer-hotoff:',
+      ];
+      const noticeRows = db
+        .prepare(
+          `SELECT DISTINCT m.session_id, m.client_id
+           FROM messages m
+           WHERE m.session_id IN (
+             SELECT session_id FROM orca_workers WHERE team_id = ?
+             UNION
+             SELECT DISTINCT sender_session_id FROM orca_team_messages WHERE team_id = ? AND channel_kind = 'peer'
+           )
+             AND m.role = 'user'
+             AND m.rewind_at IS NULL
+             AND (
+               m.client_id LIKE 'orca-peer-noreply:%'
+               OR m.client_id LIKE 'orca-peer-archived:%'
+               OR m.client_id LIKE 'orca-peer-hotoff:%'
+             )`,
+        )
+        .all(args.teamId, args.teamId) as Array<{ session_id: string; client_id: string }>;
+
+      const excludedNotices = new Set(normalizeIdList(args.excludeNoticeClientIds));
+      const closedEntries: Array<{ s: string; q: string }> = [];
+      const seenClosedEntry = new Set<string>();
+      for (const row of noticeRows) {
+        const sid = String(row.session_id);
+        const cid = String(row.client_id);
+        if (excludedNotices.has(cid)) continue;
+        for (const prefix of closurePrefixes) {
+          if (!cid.startsWith(prefix)) continue;
+          const rest = cid.slice(prefix.length).split(':')[0] ?? '';
+          for (const rawQ of rest.split(',')) {
+            const qId = rawQ.trim();
+            if (!qId) continue;
+            const key = `${sid}\u0000${qId}`;
+            if (seenClosedEntry.has(key)) continue;
+            seenClosedEntry.add(key);
+            closedEntries.push({ s: sid, q: qId });
+          }
+          break;
+        }
+      }
+
+      const closedEntriesJson = JSON.stringify(closedEntries);
+      const closedCanonicalRows = closedEntries.length > 0
+        ? (db
+            .prepare(
+              `WITH alias_map(src_id, canon_id) AS (
+                 SELECT id, COALESCE(merged_into_message_id, id)
+                 FROM orca_team_messages
+                 WHERE team_id = ? AND channel_kind = 'peer'
+               )
+               SELECT DISTINCT q.id AS q_id
+               FROM json_each(?) ce
+               LEFT JOIN alias_map am ON am.src_id = json_extract(ce.value, '$.q')
+               JOIN orca_team_messages q ON q.id = COALESCE(am.canon_id, json_extract(ce.value, '$.q'))
+               WHERE q.team_id = ?
+                 AND q.channel_kind = 'peer'
+                 AND q.sender_session_id = json_extract(ce.value, '$.s')`,
+            )
+            .all(args.teamId, closedEntriesJson, args.teamId) as Array<{ q_id: string }>)
+        : [];
+      const closedByNoticeQuestionIds = closedCanonicalRows.map((row) => String(row.q_id));
+      const closedByNoticeJson = JSON.stringify(closedByNoticeQuestionIds);
+      const includeIds = normalizeIdList(args.includeMessageIds);
+      const includeIdsJson = JSON.stringify(includeIds);
+
+      const messageRows = db
+        .prepare(
+          `WITH alias_map(src_id, canon_id) AS (
+             SELECT id, COALESCE(merged_into_message_id, id)
+             FROM orca_team_messages
+             WHERE team_id = ? AND channel_kind = 'peer'
+           ),
+           closed_notice_q(q_id) AS (
+             SELECT value FROM json_each(?)
+           ),
+           answered_q(q_id) AS (
+             SELECT DISTINCT COALESCE(am.canon_id, je.value)
+             FROM orca_team_messages r
+             JOIN json_each(r.references_json, '$.replyToMessageIds') je
+             LEFT JOIN alias_map am ON am.src_id = je.value
+             JOIN orca_team_messages q ON q.id = COALESCE(am.canon_id, je.value)
+             WHERE r.team_id = ?
+               AND r.channel_kind = 'peer'
+               AND r.references_json IS NOT NULL
+               AND r.delivery_status IN ('accepted', 'delivered')
+               AND q.team_id = ?
+               AND q.channel_kind = 'peer'
+               AND q.expects_reply = 1
+               AND r.sender_session_id = q.recipient_session_id
+               AND r.recipient_session_id = q.sender_session_id
+           ),
+           open_q(q_id) AS (
+             SELECT q.id
+             FROM orca_team_messages q
+             WHERE q.team_id = ?
+               AND q.channel_kind = 'peer'
+               AND q.expects_reply = 1
+               AND q.delivery_status IN ('pending', 'queued', 'accepted', 'delivered', 'uncertain')
+               AND q.id NOT IN (SELECT q_id FROM answered_q)
+               AND q.id NOT IN (SELECT q_id FROM closed_notice_q)
+           ),
+           inc_raw(id) AS (
+             SELECT value FROM json_each(?)
+           ),
+           inc_expanded(id) AS (
+             SELECT id FROM inc_raw
+             UNION
+             SELECT am.canon_id FROM alias_map am WHERE am.src_id IN (SELECT id FROM inc_raw)
+             UNION
+             SELECT COALESCE(am.canon_id, je.value)
+             FROM orca_team_messages m
+             JOIN json_each(m.references_json, '$.replyToMessageIds') je
+             LEFT JOIN alias_map am ON am.src_id = je.value
+             WHERE m.team_id = ?
+               AND m.channel_kind = 'peer'
+               AND m.references_json IS NOT NULL
+               AND m.id IN (SELECT id FROM inc_raw)
+           )
+           SELECT
+             m.id, m.team_id, m.sender_session_id, m.recipient_session_id, m.request_id, m.channel_kind,
+             m.link_epoch, m.message_kind, m.expects_reply, m.references_json, m.assignment_id,
+             '' AS body, m.delivery_mode, m.delivery_status, m.merged_into_message_id,
+             m.error_code, m.error_message, m.void_notified_at, m.revision, m.created_at, m.updated_at
+           FROM orca_team_messages m
+           WHERE m.team_id = ?
+             AND m.channel_kind = 'peer'
+             AND (
+               m.id IN (SELECT q_id FROM open_q)
+               OR m.id IN (SELECT id FROM inc_expanded)
+               OR (
+                 m.delivery_status IN ('pending', 'queued', 'uncertain')
+                 AND m.references_json IS NOT NULL
+                 AND EXISTS (
+                   SELECT 1
+                   FROM json_each(m.references_json, '$.replyToMessageIds') je
+                   LEFT JOIN alias_map am ON am.src_id = je.value
+                   WHERE COALESCE(am.canon_id, je.value) IN (SELECT q_id FROM open_q)
+                 )
+               )
+               OR (
+                 m.references_json IS NOT NULL
+                 AND EXISTS (
+                   SELECT 1
+                   FROM json_each(m.references_json, '$.replyToMessageIds') je
+                   LEFT JOIN alias_map am ON am.src_id = je.value
+                   WHERE COALESCE(am.canon_id, je.value) IN (SELECT id FROM inc_expanded)
+                 )
+               )
+               OR (
+                 m.merged_into_message_id IS NOT NULL
+                 AND (
+                   m.merged_into_message_id IN (SELECT q_id FROM open_q)
+                   OR m.merged_into_message_id IN (SELECT id FROM inc_expanded)
+                 )
+               )
+             )
+           ORDER BY m.created_at ASC, m.rowid ASC`,
+        )
+        .all(
+          args.teamId,
+          closedByNoticeJson,
+          args.teamId,
+          args.teamId,
+          args.teamId,
+          includeIdsJson,
+          args.teamId,
+          args.teamId,
+        ) as Record<string, unknown>[];
+      return {
+        ok: true,
+        links: linkRows.map(toLinkRecord),
+        messages: messageRows.map(toMessageRecord),
+        closedByNoticeQuestionIds,
+      };
+    }
+
     const messageRows = db
       .prepare(
         `SELECT * FROM orca_team_messages WHERE team_id = ? ORDER BY created_at ASC, rowid ASC`,

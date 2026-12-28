@@ -607,7 +607,7 @@ export function createHostOrca(ports: HostOrcaPorts) {
         source: params.targetRole === 'lead' ? 'worker' : 'lead',
         senderLabel: params.senderLabel,
         ...(params.senderSessionId ? { senderSessionId: params.senderSessionId } : {}),
-        followUpEvent: { agentText: params.agentText },
+        followUpEvent: { agentText: params.agentText, preserveTools: true },
         meta: {
           source: 'host-orca/peer-collab-notice',
           context: params.context,

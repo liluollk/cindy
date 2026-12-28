@@ -24,7 +24,9 @@ import type { DispatchOrcaInterAgentMessageResult } from './orcaInterAgentDispat
 import { isOrcaPeerCollabEnabled } from './orcaPeerCollabMode.js';
 import {
   evaluateOrcaTurnAttribution,
+  resolveEnteredLeadAssignmentIds,
   type ActiveTurnDeliveredSnapshot,
+  type ExplicitTurnReply,
 } from './orcaTurnAttribution.js';
 
 export interface OrcaPeerTeamMemberContext {
@@ -402,18 +404,30 @@ export function createOrcaPeerCollabHub(deps: OrcaPeerCollabHubDeps): OrcaPeerCo
     return coordinator ? Boolean(coordinator.getProjection(sessionId).turnInProgress) : false;
   }
 
-  function sessionHasActionableQueuedWork(sessionId: string): boolean {
-    const coordinator = deps.getCoordinator();
-    if (!coordinator) return false;
-    if (coordinator.isQueuePaused(sessionId)) return false;
-    return coordinator.hasQueuedItemWhere(
-      sessionId,
-      (item) => !item.held && !isUncertainPeerSteerItem(item),
-    );
+  const CLOSURE_NOTICE_PREFIXES = [
+    'orca-peer-noreply:',
+    'orca-peer-archived:',
+    'orca-peer-hotoff:',
+  ] as const;
+
+  const ALL_WAIT_NOTICE_PREFIXES = [
+    'orca-peer-void:',
+    'orca-peer-noreply:',
+    'orca-peer-archived:',
+    'orca-peer-hotoff:',
+    'orca-peer-mutual:',
+  ] as const;
+
+  function parseNoticeQuestionIds(clientId: string, prefixes: readonly string[]): string[] {
+    for (const prefix of prefixes) {
+      if (!clientId.startsWith(prefix)) continue;
+      const rest = clientId.slice(prefix.length).split(':')[0] ?? '';
+      return rest.split(',').map((part) => part.trim()).filter(Boolean);
+    }
+    return [];
   }
 
-  function sessionHasAnyPendingWork(sessionId: string, excludingSessionId?: string): boolean {
-    if (isSessionCurrentlyWorking(sessionId, excludingSessionId)) return true;
+  function sessionHasPendingQueueWork(sessionId: string): boolean {
     const coordinator = deps.getCoordinator();
     if (!coordinator) return false;
     return coordinator.hasQueuedItemWhere(
@@ -422,29 +436,32 @@ export function createOrcaPeerCollabHub(deps: OrcaPeerCollabHubDeps): OrcaPeerCo
     );
   }
 
-  async function hasHostNoticeAlreadyDelivered(targetSessionId: string, clientId: string): Promise<boolean> {
-    const dedupeKey = `${targetSessionId}::${clientId}`;
-    if (deliveredHostNoticeKeys.has(dedupeKey)) return true;
+  function hasQueuedClosureNoticeForQuestion(
+    senderSessionId: string,
+    questionId: string,
+    canonicalId: (id: string) => string,
+  ): boolean {
     const coordinator = deps.getCoordinator();
     if (!coordinator) return false;
-    try {
-      await coordinator.ensureQueueRestored(targetSessionId);
-    } catch {
-      return false;
-    }
-    if (
-      coordinator.hasQueuedItemWhere(targetSessionId, (item) => item.clientId === clientId)
-      || coordinator.getActiveInputClientIds(targetSessionId).includes(clientId)
-    ) {
-      deliveredHostNoticeKeys.add(dedupeKey);
-      return true;
-    }
-    const receipt = await coordinator.checkPeerDeliveryReceipt(targetSessionId, clientId);
-    if (receipt === 'accepted' || receipt === 'merged') {
-      deliveredHostNoticeKeys.add(dedupeKey);
-      return true;
-    }
-    return false;
+    const canonQ = canonicalId(questionId);
+    return coordinator.hasQueuedItemWhere(senderSessionId, (item) => {
+      const covered = parseNoticeQuestionIds(item.clientId, CLOSURE_NOTICE_PREFIXES);
+      return covered.some((id) => id === questionId || canonicalId(id) === canonQ);
+    });
+  }
+
+  function hasActiveClosureNoticeForQuestion(
+    senderSessionId: string,
+    questionId: string,
+    canonicalId: (id: string) => string,
+  ): boolean {
+    const coordinator = deps.getCoordinator();
+    if (!coordinator) return false;
+    const canonQ = canonicalId(questionId);
+    return coordinator.getActiveInputClientIds(senderSessionId).some((clientId) => {
+      const covered = parseNoticeQuestionIds(clientId, CLOSURE_NOTICE_PREFIXES);
+      return covered.some((id) => id === questionId || canonicalId(id) === canonQ);
+    });
   }
 
   async function deliverHostNoticeOnce(params: OrcaPeerHostNoticeParams): Promise<HostNoticeDeliveryResult> {
@@ -545,6 +562,7 @@ export function createOrcaPeerCollabHub(deps: OrcaPeerCollabHubDeps): OrcaPeerCo
   function analyzeTeamPeerGraph(
     links: readonly OrcaTeamLinkRecord[],
     messages: readonly OrcaTeamMessageRecord[],
+    closedByNoticeQuestionIds?: readonly string[],
   ) {
     const activeLinkEpochByPair = new Map<string, number>();
     for (const link of links) {
@@ -554,10 +572,14 @@ export function createOrcaPeerCollabHub(deps: OrcaPeerCollabHubDeps): OrcaPeerCo
     }
     const messagesById = new Map<string, OrcaTeamMessageRecord>();
     const indexById = new Map<string, number>();
+    const reportBySenderRequest = new Map<string, OrcaTeamMessageRecord>();
     for (let i = 0; i < messages.length; i += 1) {
       const msg = messages[i]!;
       messagesById.set(msg.id, msg);
       indexById.set(msg.id, i);
+      if (msg.channelKind === 'lead_report') {
+        reportBySenderRequest.set(`${msg.senderSessionId}\u0000${msg.requestId}`, msg);
+      }
     }
 
     const canonicalId = (id: string): string => {
@@ -571,6 +593,12 @@ export function createOrcaPeerCollabHub(deps: OrcaPeerCollabHubDeps): OrcaPeerCo
       }
       return cur;
     };
+
+    const closedByNoticeSet = new Set<string>();
+    for (const qId of closedByNoticeQuestionIds ?? []) {
+      closedByNoticeSet.add(qId);
+      closedByNoticeSet.add(canonicalId(qId));
+    }
 
     const repliesByQuestionId = new Map<string, OrcaTeamMessageRecord[]>();
     for (const msg of messages) {
@@ -588,6 +616,8 @@ export function createOrcaPeerCollabHub(deps: OrcaPeerCollabHubDeps): OrcaPeerCo
     const classifyOutgoingWait = (
       q: OrcaTeamMessageRecord,
       deliveredReplyIds?: ReadonlySet<string>,
+      deliveredNoticeIds?: ReadonlySet<string>,
+      evaluatingSessionId?: string,
     ): OutgoingPeerWaitState => {
       if (q.channelKind !== 'peer' || !q.expectsReply) return 'none';
       if (
@@ -599,9 +629,41 @@ export function createOrcaPeerCollabHub(deps: OrcaPeerCollabHubDeps): OrcaPeerCo
         return 'closed';
       }
       if (q.deliveryStatus === 'uncertain') return 'request_uncertain';
-      const replies = (repliesByQuestionId.get(q.id) ?? []).filter(
+      const canonQ = canonicalId(q.id);
+      const isEvaluatingSender = evaluatingSessionId !== undefined && evaluatingSessionId === q.senderSessionId;
+      const inCurrentTurnNotice = Boolean(
+        deliveredNoticeIds && (deliveredNoticeIds.has(q.id) || deliveredNoticeIds.has(canonQ)),
+      );
+      const activeNoticeInSenderTurn = hasActiveClosureNoticeForQuestion(q.senderSessionId, q.id, canonicalId);
+      if (isEvaluatingSender && activeNoticeInSenderTurn && !inCurrentTurnNotice) {
+        return 'reply_queued';
+      }
+      if (
+        closedByNoticeSet.has(q.id)
+        || closedByNoticeSet.has(canonQ)
+        || inCurrentTurnNotice
+        || activeNoticeInSenderTurn
+      ) {
+        return 'answered_accepted';
+      }
+      const replies = (repliesByQuestionId.get(canonQ) ?? []).filter(
         (r) => r.senderSessionId === q.recipientSessionId && r.recipientSessionId === q.senderSessionId,
       );
+      if (isEvaluatingSender) {
+        const activeInputs = deps.getCoordinator()?.getActiveInputClientIds(q.senderSessionId) ?? [];
+        if (activeInputs.length > 0) {
+          const activeSet = new Set(activeInputs);
+          if (
+            replies.some(
+              (r) =>
+                (activeSet.has(r.id) || activeSet.has(canonicalId(r.id)))
+                && !(deliveredReplyIds && (deliveredReplyIds.has(r.id) || deliveredReplyIds.has(canonicalId(r.id)))),
+            )
+          ) {
+            return 'reply_queued';
+          }
+        }
+      }
       if (
         replies.some(
           (r) =>
@@ -613,6 +675,9 @@ export function createOrcaPeerCollabHub(deps: OrcaPeerCollabHubDeps): OrcaPeerCo
         return 'answered_accepted';
       }
       if (replies.some((r) => r.deliveryStatus === 'queued')) {
+        return 'reply_queued';
+      }
+      if (hasQueuedClosureNoticeForQuestion(q.senderSessionId, q.id, canonicalId)) {
         return 'reply_queued';
       }
       if (replies.some((r) => r.deliveryStatus === 'uncertain')) {
@@ -631,6 +696,30 @@ export function createOrcaPeerCollabHub(deps: OrcaPeerCollabHubDeps): OrcaPeerCo
         ancestors.add(targetId);
         ancestors.add(canonicalId(targetId));
         cur = messagesById.get(targetId);
+      }
+      return ancestors;
+    };
+
+    const reportRevisionAncestors = (report: OrcaTeamMessageRecord): Set<string> => {
+      const ancestors = new Set<string>();
+      let cur: OrcaTeamMessageRecord | undefined = report;
+      const visited = new Set<string>([report.id]);
+      while (cur?.correctsMessageId) {
+        const rawRef: string = cur.correctsMessageId;
+        const target: OrcaTeamMessageRecord | undefined =
+          messagesById.get(rawRef)
+          ?? reportBySenderRequest.get(`${report.senderSessionId}\u0000${rawRef}`);
+        if (
+          !target
+          || target.channelKind !== 'lead_report'
+          || target.senderSessionId !== report.senderSessionId
+          || visited.has(target.id)
+        ) {
+          break;
+        }
+        visited.add(target.id);
+        ancestors.add(target.id);
+        cur = target;
       }
       return ancestors;
     };
@@ -659,14 +748,25 @@ export function createOrcaPeerCollabHub(deps: OrcaPeerCollabHubDeps): OrcaPeerCo
           adoptedSet.add(id);
           adoptedSet.add(canonicalId(id));
         }
+        const ownCovered = new Set<string>(adoptedSet);
+        for (const id of adoptedSet) {
+          const rec = messagesById.get(id);
+          if (!rec) continue;
+          for (const anc of correctionAncestors(rec)) {
+            ownCovered.add(anc);
+          }
+        }
         const supersedingReports = leadReports.filter(
           (candidate) =>
             candidate.id !== report.id
             && candidate.senderSessionId === report.senderSessionId
-            && (candidate.correctsMessageId === report.id || candidate.correctsMessageId === report.requestId),
+            && reportRevisionAncestors(candidate).has(report.id),
         );
         const matchingCorrections: OrcaTeamMessageRecord[] = [];
         for (const corr of validCorrections) {
+          if (ownCovered.has(corr.id) || ownCovered.has(canonicalId(corr.id))) {
+            continue;
+          }
           const ancestors = correctionAncestors(corr);
           let affects = false;
           for (const anc of ancestors) {
@@ -717,71 +817,174 @@ export function createOrcaPeerCollabHub(deps: OrcaPeerCollabHubDeps): OrcaPeerCo
       return results;
     };
 
-    const detectIdleMutualWaitCycles = (
+    const buildWaitGraph = (
       roster: OrcaPeerTeamRoster | null,
       excludingWorkingSessionId?: string,
-    ): Array<{ members: string[]; questions: OrcaTeamMessageRecord[] }> => {
+      deliveredReplyIds?: ReadonlySet<string>,
+      deliveredNoticeIds?: ReadonlySet<string>,
+    ) => {
       const activeWorkerSessions = new Set<string>(
         (roster?.workers ?? [])
           .filter((w) => isWorkerActiveStatus(w.status) && !w.isRemote)
           .map((w) => w.sessionId),
       );
       const edgesBySender = new Map<string, OrcaTeamMessageRecord[]>();
+      const reverseSendersByRecipient = new Map<string, Set<string>>();
+      const activeProgressNodes = new Set<string>();
+
+      for (const sid of activeWorkerSessions) {
+        if (isSessionCurrentlyWorking(sid, excludingWorkingSessionId) || sessionHasPendingQueueWork(sid)) {
+          activeProgressNodes.add(sid);
+        }
+      }
+
       for (const msg of messages) {
         if (msg.channelKind !== 'peer' || !msg.expectsReply) continue;
-        if (msg.deliveryStatus !== 'accepted' && msg.deliveryStatus !== 'delivered') continue;
         if (!activeWorkerSessions.has(msg.senderSessionId) || !activeWorkerSessions.has(msg.recipientSessionId)) {
           continue;
         }
         const activeEpoch = activeLinkEpochByPair.get(pairKey(msg.senderSessionId, msg.recipientSessionId));
         if (activeEpoch === undefined || msg.linkEpoch !== activeEpoch) continue;
-        if (classifyOutgoingWait(msg) !== 'awaiting_reply') continue;
-        const list = edgesBySender.get(msg.senderSessionId) ?? [];
-        list.push(msg);
-        edgesBySender.set(msg.senderSessionId, list);
+        const wait = classifyOutgoingWait(msg, deliveredReplyIds, deliveredNoticeIds);
+        if (wait === 'reply_queued') {
+          activeProgressNodes.add(msg.senderSessionId);
+          continue;
+        }
+        if (wait !== 'awaiting_reply') continue;
+        if (
+          msg.deliveryStatus === 'queued'
+          || msg.deliveryStatus === 'pending'
+          || msg.deliveryStatus === 'accepted'
+          || msg.deliveryStatus === 'delivered'
+        ) {
+          if (msg.deliveryStatus === 'queued' || msg.deliveryStatus === 'pending') {
+            activeProgressNodes.add(msg.recipientSessionId);
+          }
+          const list = edgesBySender.get(msg.senderSessionId) ?? [];
+          list.push(msg);
+          edgesBySender.set(msg.senderSessionId, list);
+          let rev = reverseSendersByRecipient.get(msg.recipientSessionId);
+          if (!rev) {
+            rev = new Set();
+            reverseSendersByRecipient.set(msg.recipientSessionId, rev);
+          }
+          rev.add(msg.senderSessionId);
+        }
       }
 
-      const seenCycles = new Set<string>();
+      const canReachActive = new Set<string>(activeProgressNodes);
+      const queue = [...activeProgressNodes];
+      for (let i = 0; i < queue.length; i += 1) {
+        const cur = queue[i]!;
+        const parents = reverseSendersByRecipient.get(cur);
+        if (!parents) continue;
+        for (const parent of parents) {
+          if (canReachActive.has(parent)) continue;
+          canReachActive.add(parent);
+          queue.push(parent);
+        }
+      }
+
+      return { edgesBySender, canReachActive };
+    };
+
+    const detectIdleMutualWaitCycles = (
+      roster: OrcaPeerTeamRoster | null,
+      excludingWorkingSessionId?: string,
+      deliveredReplyIds?: ReadonlySet<string>,
+      deliveredNoticeIds?: ReadonlySet<string>,
+    ): Array<{ members: string[]; questions: OrcaTeamMessageRecord[] }> => {
+      const { edgesBySender, canReachActive } = buildWaitGraph(
+        roster,
+        excludingWorkingSessionId,
+        deliveredReplyIds,
+        deliveredNoticeIds,
+      );
+
+      const adj = new Map<string, string[]>();
+      const allNodes = new Set<string>();
+      for (const [sender, edges] of edgesBySender.entries()) {
+        allNodes.add(sender);
+        const nextSet = new Set<string>();
+        for (const edge of edges) {
+          if (edge.deliveryStatus !== 'accepted' && edge.deliveryStatus !== 'delivered') continue;
+          allNodes.add(edge.recipientSessionId);
+          nextSet.add(edge.recipientSessionId);
+        }
+        adj.set(sender, [...nextSet].sort());
+      }
+
+      let nextIndex = 0;
+      const indices = new Map<string, number>();
+      const lowlinks = new Map<string, number>();
+      const stack: string[] = [];
+      const onStack = new Set<string>();
+      const sccs: string[][] = [];
+
+      const strongConnect = (v: string) => {
+        indices.set(v, nextIndex);
+        lowlinks.set(v, nextIndex);
+        nextIndex += 1;
+        stack.push(v);
+        onStack.add(v);
+
+        for (const w of adj.get(v) ?? []) {
+          if (!indices.has(w)) {
+            strongConnect(w);
+            lowlinks.set(v, Math.min(lowlinks.get(v)!, lowlinks.get(w)!));
+          } else if (onStack.has(w)) {
+            lowlinks.set(v, Math.min(lowlinks.get(v)!, indices.get(w)!));
+          }
+        }
+
+        if (lowlinks.get(v) === indices.get(v)) {
+          const component: string[] = [];
+          for (;;) {
+            const w = stack.pop()!;
+            onStack.delete(w);
+            component.push(w);
+            if (w === v) break;
+          }
+          if (component.length >= 2) {
+            sccs.push(component);
+          }
+        }
+      };
+
+      for (const node of [...allNodes].sort()) {
+        if (!indices.has(node)) strongConnect(node);
+      }
+
       const cycles: Array<{ members: string[]; questions: OrcaTeamMessageRecord[] }> = [];
-      const nodes = [...edgesBySender.keys()].sort();
-      for (const start of nodes) {
-        const stack: Array<{ node: string; pathNodes: string[]; pathQuestions: OrcaTeamMessageRecord[] }> = [
-          { node: start, pathNodes: [start], pathQuestions: [] },
-        ];
-        while (stack.length > 0) {
-          const current = stack.pop()!;
-          const outgoing = edgesBySender.get(current.node) ?? [];
-          for (const edge of outgoing) {
-            const next = edge.recipientSessionId;
-            const cycleIdx = current.pathNodes.indexOf(next);
-            if (cycleIdx >= 0) {
-              const cycleMembers = current.pathNodes.slice(cycleIdx);
-              const cycleQuestions = [...current.pathQuestions.slice(cycleIdx), edge];
-              const allIdleWithoutWork = cycleMembers.every(
-                (sid) =>
-                  !isSessionCurrentlyWorking(sid, excludingWorkingSessionId)
-                  && !sessionHasActionableQueuedWork(sid),
-              );
-              if (!allIdleWithoutWork) continue;
-              const cycleKey = cycleQuestions.map((q) => q.id).sort().join(',');
-              if (seenCycles.has(cycleKey)) continue;
-              seenCycles.add(cycleKey);
-              cycles.push({
-                members: [...cycleMembers].sort(),
-                questions: cycleQuestions.sort((a, b) => a.id.localeCompare(b.id)),
-              });
-            } else if (!current.pathNodes.includes(next)) {
-              stack.push({
-                node: next,
-                pathNodes: [...current.pathNodes, next],
-                pathQuestions: [...current.pathQuestions, edge],
-              });
+      for (const component of sccs) {
+        if (component.some((sid) => canReachActive.has(sid))) continue;
+        const memberSet = new Set(component);
+        const cycleQuestions: OrcaTeamMessageRecord[] = [];
+        for (const sid of component) {
+          for (const edge of edgesBySender.get(sid) ?? []) {
+            if (
+              (edge.deliveryStatus === 'accepted' || edge.deliveryStatus === 'delivered')
+              && memberSet.has(edge.recipientSessionId)
+            ) {
+              cycleQuestions.push(edge);
             }
           }
         }
+        if (cycleQuestions.length === 0) continue;
+        cycles.push({
+          members: [...component].sort(),
+          questions: cycleQuestions.sort((a, b) => a.id.localeCompare(b.id)),
+        });
       }
       return cycles;
     };
+
+    const computeActiveReachableNodes = (
+      roster: OrcaPeerTeamRoster | null,
+      excludingWorkingSessionId?: string,
+      deliveredReplyIds?: ReadonlySet<string>,
+      deliveredNoticeIds?: ReadonlySet<string>,
+    ): Set<string> => buildWaitGraph(roster, excludingWorkingSessionId, deliveredReplyIds, deliveredNoticeIds).canReachActive;
 
     return {
       activeLinkEpochByPair,
@@ -789,8 +992,10 @@ export function createOrcaPeerCollabHub(deps: OrcaPeerCollabHubDeps): OrcaPeerCo
       canonicalId,
       repliesByQuestionId,
       classifyOutgoingWait,
+      reportRevisionAncestors,
       computePendingReportReviews,
       detectIdleMutualWaitCycles,
+      computeActiveReachableNodes,
     };
   }
 
@@ -947,16 +1152,19 @@ export function createOrcaPeerCollabHub(deps: OrcaPeerCollabHubDeps): OrcaPeerCo
             `[Orca Host Notice (kind: voided_peer_message, message_id: ${rec.id}, recipient: ${rec.recipientSessionId}, reason: ${reasonCode}` +
             `${rec.assignmentId ? `, assignment_id: ${rec.assignmentId}` : ''})]\n` +
             `${rawContent}`;
-          const res = await deliverHostNoticeOnce({
-            targetSessionId: rec.senderSessionId,
-            clientId: `orca-peer-void:${rec.id}`,
-            rawContent,
-            agentText,
-            senderLabel: 'Orca Host',
-            context: `peer_void_notice/${rec.id}`,
-          });
-          if (res.ok) {
-            deliveredRecords.push(rec);
+          try {
+            const res = await deliverHostNoticeOnce({
+              targetSessionId: rec.senderSessionId,
+              clientId: `orca-peer-void:${rec.id}`,
+              rawContent,
+              agentText,
+              senderLabel: 'Orca Host',
+              context: `peer_void_notice/${rec.id}`,
+            });
+            if (res.ok) {
+              deliveredRecords.push(rec);
+            }
+          } catch {
           }
         }
       } else {
@@ -999,23 +1207,65 @@ export function createOrcaPeerCollabHub(deps: OrcaPeerCollabHubDeps): OrcaPeerCo
       return { notifiedMessageIds: [] };
     }
     await flushPendingDeliveryConfirmations();
-    const pending = await deps.store.listPendingVoidNotices(params);
-    const notifiedMessageIds = await emitVoidNoticesOnce(pending);
+    if (params?.limit !== undefined) {
+      const pending = await deps.store.listPendingVoidNotices(params);
+      const notifiedMessageIds = await emitVoidNoticesOnce(pending);
+      return { notifiedMessageIds };
+    }
+    const PAGE_SIZE = 200;
+    const notifiedMessageIds: string[] = [];
+    let afterCursor: { createdAt: number; id: string } | undefined;
+    for (;;) {
+      const pending = await deps.store.listPendingVoidNotices({
+        ...(params?.teamId ? { teamId: params.teamId } : {}),
+        limit: PAGE_SIZE,
+        ...(afterCursor ? { afterCursor } : {}),
+      });
+      if (pending.length === 0) break;
+      const last = pending[pending.length - 1]!;
+      const nextCursor = { createdAt: last.createdAt, id: last.id };
+      const batchNotified = await emitVoidNoticesOnce(pending);
+      notifiedMessageIds.push(...batchNotified);
+      if (pending.length < PAGE_SIZE) break;
+      if (
+        afterCursor
+        && afterCursor.createdAt === nextCursor.createdAt
+        && afterCursor.id === nextCursor.id
+      ) {
+        break;
+      }
+      afterCursor = nextCursor;
+    }
     return { notifiedMessageIds };
   }
 
   async function emitPendingReviewNoticesForTeam(
     teamId: string,
-    onlyCorrectionId?: string,
+    opts?: { onlyCorrectionId?: string; onlyReportId?: string },
   ): Promise<string[]> {
     if (!deps.dispatchHostNotice) return [];
-    const graphData = await deps.store.listTeamPeerGraph({ teamId });
+    const graphData = await deps.store.listTeamPeerGraph({ teamId, mode: 'review' });
     const graph = analyzeTeamPeerGraph(graphData.links, graphData.messages);
     const reviews = graph.computePendingReportReviews();
     const notifiedKeys: string[] = [];
     for (const review of reviews) {
+      if (
+        opts?.onlyReportId
+        && review.report.id !== opts.onlyReportId
+        && review.report.requestId !== opts.onlyReportId
+      ) {
+        continue;
+      }
       for (const corr of review.pendingCorrections) {
-        if (onlyCorrectionId && corr.id !== onlyCorrectionId) continue;
+        if (opts?.onlyCorrectionId && corr.id !== opts.onlyCorrectionId) continue;
+        const shadowedByNewerBranchReport = reviews.some(
+          (other) =>
+            other.report.id !== review.report.id
+            && other.report.senderSessionId === review.report.senderSessionId
+            && other.pendingCorrections.some((c) => c.id === corr.id)
+            && graph.reportRevisionAncestors(other.report).has(review.report.id),
+        );
+        if (shadowedByNewerBranchReport) continue;
         const reviewKey = `${review.report.id}:${corr.id}`;
         const rawContent =
           `Report ${review.report.requestId} needs review: adopted message ${corr.correctsMessageId ?? ''} ` +
@@ -1219,6 +1469,110 @@ export function createOrcaPeerCollabHub(deps: OrcaPeerCollabHubDeps): OrcaPeerCo
       ?? (messageKind === 'request');
     const delivery: OrcaTeamMessageDeliveryMode = params.delivery ?? 'queue';
 
+    let resolvedAssignmentId: string | null | undefined = params.assignmentId;
+    if (
+      resolvedAssignmentId === undefined
+      && expectsReply
+      && messageKind !== 'reply'
+      && messageKind !== 'correction'
+    ) {
+      const coordinator = deps.getCoordinator();
+      const activeSnap = coordinator?.getActiveTurnDeliveredInputs(params.senderSessionId) ?? null;
+      if (activeSnap && activeSnap.provenanceComplete && activeSnap.inputs.length > 0) {
+        const resumedFromTurn = new Set<string>();
+        const peerLookupIds: string[] = [];
+        let hasUnattributableInput = false;
+        for (const entry of activeSnap.inputs) {
+          if (entry.sourceKind === 'orca-lead') continue;
+          if (entry.sourceKind === 'orca-peer') {
+            const directIds = [
+              ...(entry.orcaPeer?.replyToMessageIds ?? []),
+              ...(entry.orcaPeer?.replyToMessageId ? [entry.orcaPeer.replyToMessageId] : []),
+            ];
+            if (directIds.length > 0) {
+              peerLookupIds.push(...directIds);
+            } else {
+              const entryMsgId = entry.orcaPeer?.teamMessageId ?? entry.clientId;
+              if (entryMsgId) peerLookupIds.push(entryMsgId);
+              else hasUnattributableInput = true;
+            }
+          } else {
+            const noticeIds = parseNoticeQuestionIds(entry.clientId, ALL_WAIT_NOTICE_PREFIXES);
+            if (noticeIds.length > 0) {
+              peerLookupIds.push(...noticeIds);
+            } else {
+              hasUnattributableInput = true;
+            }
+          }
+        }
+        if (!hasUnattributableInput && peerLookupIds.length > 0) {
+          const lookedUp = await deps.store
+            .getMessagesByIds({ teamId: senderCtx.teamId, messageIds: peerLookupIds })
+            .catch(() => []);
+          const byId = new Map(lookedUp.map((m) => [m.id, m]));
+          const resolveCanon = (id: string): string => {
+            let cur = id;
+            const seen = new Set<string>();
+            while (cur && !seen.has(cur)) {
+              seen.add(cur);
+              const rec = byId.get(cur);
+              if (!rec?.mergedIntoMessageId) break;
+              cur = rec.mergedIntoMessageId;
+            }
+            return cur;
+          };
+          for (const entry of activeSnap.inputs) {
+            if (entry.sourceKind === 'orca-lead') continue;
+            if (entry.sourceKind === 'orca-peer') {
+              const entryMsg = byId.get(resolveCanon(entry.orcaPeer?.teamMessageId ?? entry.clientId));
+              const replyTargets = [
+                ...(entry.orcaPeer?.replyToMessageIds ?? []),
+                ...(entry.orcaPeer?.replyToMessageId ? [entry.orcaPeer.replyToMessageId] : []),
+                ...(entryMsg?.replyToMessageIds ?? []),
+              ];
+              if (replyTargets.length === 0) {
+                hasUnattributableInput = true;
+                break;
+              }
+              let matchedAllTargets = true;
+              for (const rawTarget of replyTargets) {
+                const q = byId.get(resolveCanon(rawTarget)) ?? byId.get(rawTarget);
+                if (q && q.senderSessionId === params.senderSessionId && q.assignmentId) {
+                  resumedFromTurn.add(q.assignmentId);
+                } else {
+                  matchedAllTargets = false;
+                  break;
+                }
+              }
+              if (!matchedAllTargets) {
+                hasUnattributableInput = true;
+                break;
+              }
+            } else {
+              const noticeIds = parseNoticeQuestionIds(entry.clientId, ALL_WAIT_NOTICE_PREFIXES);
+              for (const rawTarget of noticeIds) {
+                const q = byId.get(resolveCanon(rawTarget)) ?? byId.get(rawTarget);
+                if (q && q.senderSessionId === params.senderSessionId && q.assignmentId) {
+                  resumedFromTurn.add(q.assignmentId);
+                } else {
+                  hasUnattributableInput = true;
+                  break;
+                }
+              }
+              if (hasUnattributableInput) break;
+            }
+          }
+        }
+        if (!hasUnattributableInput) {
+          const enteredLead = resolveEnteredLeadAssignmentIds(activeSnap.inputs, resumedFromTurn);
+          const allAttributed = new Set<string>([...enteredLead, ...resumedFromTurn]);
+          if (allAttributed.size === 1) {
+            resolvedAssignmentId = [...allAttributed][0]!;
+          }
+        }
+      }
+    }
+
     const reserved = await deps.store.reservePeerMessage({
       teamId: senderCtx.teamId,
       senderSessionId: params.senderSessionId,
@@ -1228,7 +1582,7 @@ export function createOrcaPeerCollabHub(deps: OrcaPeerCollabHubDeps): OrcaPeerCo
       expectsReply,
       ...(replyToMessageIds.length ? { replyToMessageIds } : {}),
       ...(params.correctsMessageId ? { correctsMessageId: params.correctsMessageId } : {}),
-      ...(params.assignmentId !== undefined ? { assignmentId: params.assignmentId } : {}),
+      ...(resolvedAssignmentId !== undefined ? { assignmentId: resolvedAssignmentId } : {}),
       body,
       deliveryMode: delivery,
       now: now(),
@@ -1304,7 +1658,7 @@ export function createOrcaPeerCollabHub(deps: OrcaPeerCollabHubDeps): OrcaPeerCo
         expectsReply,
         ...(replyToMessageIds.length ? { replyToMessageIds } : {}),
         ...(params.correctsMessageId ? { correctsMessageId: params.correctsMessageId } : {}),
-        ...(params.assignmentId !== undefined ? { assignmentId: params.assignmentId } : {}),
+        ...(resolvedAssignmentId !== undefined ? { assignmentId: resolvedAssignmentId } : {}),
         body,
         delivery,
       });
@@ -1383,7 +1737,7 @@ export function createOrcaPeerCollabHub(deps: OrcaPeerCollabHubDeps): OrcaPeerCo
         && params.correctsMessageId
         && (finalMsg.deliveryStatus === 'accepted' || finalMsg.deliveryStatus === 'queued')
       ) {
-        await emitPendingReviewNoticesForTeam(senderCtx.teamId, finalMsg.id).catch(() => undefined);
+        await emitPendingReviewNoticesForTeam(senderCtx.teamId, { onlyCorrectionId: finalMsg.id }).catch(() => undefined);
       }
       return {
         ok: true as const,
@@ -1447,6 +1801,9 @@ export function createOrcaPeerCollabHub(deps: OrcaPeerCollabHubDeps): OrcaPeerCo
         message: res.message,
         ...(res.existingMessage ? { existingMessage: res.existingMessage } : {}),
       };
+    }
+    if (!res.deduplicated && res.message) {
+      await emitPendingReviewNoticesForTeam(params.teamId, { onlyReportId: res.message.id }).catch(() => undefined);
     }
     return {
       ok: true as const,
@@ -1982,9 +2339,13 @@ export function createOrcaPeerCollabHub(deps: OrcaPeerCollabHubDeps): OrcaPeerCo
     }
     await emitVoidNoticesOnce(voidedMessages);
     if (deps.dispatchHostNotice) {
-      const graphData = await deps.store.listTeamPeerGraph({ teamId }).catch(() => null);
+      const graphData = await deps.store.listTeamPeerGraph({ teamId, mode: 'wait' }).catch(() => null);
       if (graphData) {
-        const graph = analyzeTeamPeerGraph(graphData.links, graphData.messages);
+        const graph = analyzeTeamPeerGraph(
+          graphData.links,
+          graphData.messages,
+          graphData.closedByNoticeQuestionIds,
+        );
         for (const msg of graphData.messages) {
           if (
             msg.channelKind !== 'peer'
@@ -2022,7 +2383,7 @@ export function createOrcaPeerCollabHub(deps: OrcaPeerCollabHubDeps): OrcaPeerCo
       return { ok: false, errorCode: 'PEER_COLLAB_DISABLED', reviews: [] };
     }
     await flushPendingDeliveryConfirmations();
-    const graphData = await deps.store.listTeamPeerGraph({ teamId: params.teamId });
+    const graphData = await deps.store.listTeamPeerGraph({ teamId: params.teamId, mode: 'review' });
     const graph = analyzeTeamPeerGraph(graphData.links, graphData.messages);
     return {
       ok: true,
@@ -2124,21 +2485,73 @@ export function createOrcaPeerCollabHub(deps: OrcaPeerCollabHubDeps): OrcaPeerCo
         isPurePeerTurn: false,
       };
     }
+    const includeMessageIds: string[] = [];
+    const turnClientIds = new Set<string>();
+    for (const entry of params.deliveredTurn?.inputs ?? []) {
+      if (entry.clientId) turnClientIds.add(entry.clientId);
+      if (entry.sourceKind === 'orca-peer') {
+        const msgId = entry.orcaPeer?.teamMessageId ?? entry.clientId;
+        if (msgId) includeMessageIds.push(msgId);
+        for (const alias of entry.mergedClientIds ?? []) {
+          if (alias) includeMessageIds.push(alias);
+        }
+        for (const targetId of entry.orcaPeer?.replyToMessageIds ?? []) {
+          if (targetId) includeMessageIds.push(targetId);
+        }
+        if (entry.orcaPeer?.replyToMessageId) {
+          includeMessageIds.push(entry.orcaPeer.replyToMessageId);
+        }
+      } else if (entry.sourceKind !== 'orca-lead') {
+        includeMessageIds.push(...parseNoticeQuestionIds(entry.clientId, ALL_WAIT_NOTICE_PREFIXES));
+      }
+    }
+    const excludeNoticeClientIds: string[] = [];
+    const liveActive = deps.getCoordinator()?.getActiveTurnDeliveredInputs(params.sessionId) ?? null;
+    if (liveActive && liveActive.inputs.length > 0) {
+      for (const entry of liveActive.inputs) {
+        if (entry.clientId && turnClientIds.has(entry.clientId)) continue;
+        if (entry.sourceKind === 'orca-peer') {
+          const msgId = entry.orcaPeer?.teamMessageId ?? entry.clientId;
+          if (msgId) includeMessageIds.push(msgId);
+          for (const targetId of entry.orcaPeer?.replyToMessageIds ?? []) {
+            if (targetId) includeMessageIds.push(targetId);
+          }
+          if (entry.orcaPeer?.replyToMessageId) {
+            includeMessageIds.push(entry.orcaPeer.replyToMessageId);
+          }
+        } else if (entry.sourceKind !== 'orca-lead') {
+          const nextTurnNoticeIds = parseNoticeQuestionIds(entry.clientId, ALL_WAIT_NOTICE_PREFIXES);
+          if (nextTurnNoticeIds.length > 0) {
+            excludeNoticeClientIds.push(entry.clientId);
+            includeMessageIds.push(...nextTurnNoticeIds);
+          }
+        }
+      }
+    }
+
     const [roster, graphData] = await Promise.all([
       deps.resolveTeamById(ctx.teamId),
-      deps.store.listTeamPeerGraph({ teamId: ctx.teamId }),
+      deps.store.listTeamPeerGraph({
+        teamId: ctx.teamId,
+        mode: 'wait',
+        ...(includeMessageIds.length > 0 ? { includeMessageIds } : {}),
+        ...(excludeNoticeClientIds.length > 0 ? { excludeNoticeClientIds } : {}),
+      }),
     ]);
-    const graph = analyzeTeamPeerGraph(graphData.links, graphData.messages);
+    const graph = analyzeTeamPeerGraph(
+      graphData.links,
+      graphData.messages,
+      graphData.closedByNoticeQuestionIds,
+    );
     const workerBySession = new Map((roster?.workers ?? []).map((w) => [w.sessionId, w]));
 
-    const enteredLeadSet = new Set<string>();
     const resumedLeadSet = new Set<string>();
     const deliveredInputPeerIds = new Set<string>();
     const deliveredNoticeQuestionIds = new Set<string>();
 
     for (const entry of params.deliveredTurn?.inputs ?? []) {
       if (entry.sourceKind === 'orca-lead') {
-        enteredLeadSet.add(entry.orcaPeer?.assignmentId ?? entry.clientId);
+        continue;
       } else if (entry.sourceKind === 'orca-peer') {
         const canonicalEntryId = graph.canonicalId(entry.orcaPeer?.teamMessageId ?? entry.clientId);
         deliveredInputPeerIds.add(canonicalEntryId);
@@ -2158,28 +2571,27 @@ export function createOrcaPeerCollabHub(deps: OrcaPeerCollabHubDeps): OrcaPeerCo
           }
         }
       } else {
-        const noticePrefixes = [
-          'orca-peer-void:',
-          'orca-peer-noreply:',
-          'orca-peer-archived:',
-          'orca-peer-hotoff:',
-          'orca-peer-mutual:',
-        ];
-        for (const prefix of noticePrefixes) {
-          if (!entry.clientId.startsWith(prefix)) continue;
-          const rest = entry.clientId.slice(prefix.length).split(':')[0] ?? '';
-          for (const qId of rest.split(',').filter(Boolean)) {
-            deliveredNoticeQuestionIds.add(qId);
-            const q = graph.messagesById.get(graph.canonicalId(qId)) ?? graph.messagesById.get(qId);
-            if (q && q.senderSessionId === params.sessionId && q.assignmentId) {
-              resumedLeadSet.add(q.assignmentId);
-            }
+        for (const qId of parseNoticeQuestionIds(entry.clientId, ALL_WAIT_NOTICE_PREFIXES)) {
+          const canonQ = graph.canonicalId(qId);
+          deliveredNoticeQuestionIds.add(qId);
+          deliveredNoticeQuestionIds.add(canonQ);
+          const q = graph.messagesById.get(canonQ) ?? graph.messagesById.get(qId);
+          if (q && q.senderSessionId === params.sessionId && q.assignmentId) {
+            resumedLeadSet.add(q.assignmentId);
           }
         }
       }
     }
+    const enteredLeadSet = new Set<string>(
+      resolveEnteredLeadAssignmentIds(params.deliveredTurn?.inputs ?? [], resumedLeadSet),
+    );
 
-    const mutualCycles = graph.detectIdleMutualWaitCycles(roster, params.sessionId);
+    const mutualCycles = graph.detectIdleMutualWaitCycles(
+      roster,
+      params.sessionId,
+      deliveredInputPeerIds,
+      deliveredNoticeQuestionIds,
+    );
     const mutualQuestionIds = new Set<string>();
     for (const cycle of mutualCycles) {
       for (const q of cycle.questions) mutualQuestionIds.add(q.id);
@@ -2187,6 +2599,13 @@ export function createOrcaPeerCollabHub(deps: OrcaPeerCollabHubDeps): OrcaPeerCo
     const notifiedMutualWaitKeys = roster
       ? await emitMutualWaitNotices(roster, mutualCycles).catch(() => [])
       : [];
+
+    const activeReachable = graph.computeActiveReachableNodes(
+      roster,
+      params.sessionId,
+      deliveredInputPeerIds,
+      deliveredNoticeQuestionIds,
+    );
 
     const waitingLeadSet = new Set<string>();
     const uncertainLeadSet = new Set<string>();
@@ -2201,7 +2620,7 @@ export function createOrcaPeerCollabHub(deps: OrcaPeerCollabHubDeps): OrcaPeerCo
     const hasActiveDownstreamWait = (excludePeerSessionId?: string): boolean => {
       for (const q of outgoingRequests) {
         if (excludePeerSessionId && q.recipientSessionId === excludePeerSessionId) continue;
-        const wait = graph.classifyOutgoingWait(q, deliveredInputPeerIds);
+        const wait = graph.classifyOutgoingWait(q, deliveredInputPeerIds, deliveredNoticeQuestionIds, params.sessionId);
         if (wait === 'reply_queued' || wait === 'request_uncertain' || wait === 'reply_uncertain') {
           return true;
         }
@@ -2214,7 +2633,7 @@ export function createOrcaPeerCollabHub(deps: OrcaPeerCollabHubDeps): OrcaPeerCo
             && activeEpoch !== undefined
             && q.linkEpoch === activeEpoch
             && !mutualQuestionIds.has(q.id)
-            && (q.deliveryStatus === 'queued' || sessionHasAnyPendingWork(q.recipientSessionId, params.sessionId))
+            && (q.deliveryStatus === 'queued' || activeReachable.has(q.recipientSessionId))
           ) {
             return true;
           }
@@ -2224,7 +2643,7 @@ export function createOrcaPeerCollabHub(deps: OrcaPeerCollabHubDeps): OrcaPeerCo
     };
 
     for (const q of outgoingRequests) {
-      const wait = graph.classifyOutgoingWait(q, deliveredInputPeerIds);
+      const wait = graph.classifyOutgoingWait(q, deliveredInputPeerIds, deliveredNoticeQuestionIds, params.sessionId);
       const bucket = q.assignmentId ?? '__default__';
       if (wait === 'reply_queued') {
         suppressedReaskSet.add(q.id);
@@ -2249,17 +2668,7 @@ export function createOrcaPeerCollabHub(deps: OrcaPeerCollabHubDeps): OrcaPeerCo
         }
         const recipientCanStillReply =
           q.deliveryStatus === 'queued'
-          || sessionHasAnyPendingWork(q.recipientSessionId, params.sessionId)
-          || graphData.messages.some(
-            (downstream) =>
-              downstream.channelKind === 'peer'
-              && downstream.expectsReply
-              && downstream.senderSessionId === q.recipientSessionId
-              && (
-                graph.classifyOutgoingWait(downstream) === 'awaiting_reply'
-                || graph.classifyOutgoingWait(downstream) === 'reply_queued'
-              ),
-          );
+          || activeReachable.has(q.recipientSessionId);
         if (recipientCanStillReply) {
           waitingLeadSet.add(bucket);
         }
@@ -2267,7 +2676,7 @@ export function createOrcaPeerCollabHub(deps: OrcaPeerCollabHubDeps): OrcaPeerCo
     }
 
     const notifiedMissingReplyQuestionIds: string[] = [];
-    const hasOwnRunnableQueue = sessionHasActionableQueuedWork(params.sessionId);
+    const hasOwnPendingQueue = sessionHasPendingQueueWork(params.sessionId);
     const incomingAcceptedOpen = graphData.messages.filter((msg) => {
       if (
         msg.channelKind !== 'peer'
@@ -2277,10 +2686,10 @@ export function createOrcaPeerCollabHub(deps: OrcaPeerCollabHubDeps): OrcaPeerCo
       ) {
         return false;
       }
-      return graph.classifyOutgoingWait(msg) === 'awaiting_reply';
+      return graph.classifyOutgoingWait(msg, deliveredInputPeerIds, deliveredNoticeQuestionIds) === 'awaiting_reply';
     });
 
-    if (incomingAcceptedOpen.length > 0 && !hasOwnRunnableQueue && deps.dispatchHostNotice) {
+    if (incomingAcceptedOpen.length > 0 && !hasOwnPendingQueue && deps.dispatchHostNotice) {
       const groupedBySender = new Map<string, OrcaTeamMessageRecord[]>();
       for (const q of incomingAcceptedOpen) {
         if (mutualQuestionIds.has(q.id)) continue;
@@ -2290,19 +2699,34 @@ export function createOrcaPeerCollabHub(deps: OrcaPeerCollabHubDeps): OrcaPeerCo
         const senderWorker = workerBySession.get(q.senderSessionId);
         if (!senderWorker || !isWorkerActiveStatus(senderWorker.status)) continue;
         if (hasActiveDownstreamWait(undefined)) continue;
-        if (await hasHostNoticeAlreadyDelivered(q.senderSessionId, `orca-peer-noreply:${q.id}`)) {
-          notifiedMissingReplyIds.add(q.id);
-          continue;
-        }
         const list = groupedBySender.get(q.senderSessionId) ?? [];
         list.push(q);
         groupedBySender.set(q.senderSessionId, list);
       }
 
+      const explicitReplies: ExplicitTurnReply[] = [];
+      for (const entry of params.deliveredTurn?.inputs ?? []) {
+        if (entry.sourceKind !== 'orca-peer' || !entry.senderSessionId) continue;
+        const canonIn = graph.canonicalId(entry.orcaPeer?.teamMessageId ?? entry.clientId);
+        const replies = (graph.repliesByQuestionId.get(canonIn) ?? []).filter(
+          (r) =>
+            r.senderSessionId === params.sessionId
+            && r.recipientSessionId === entry.senderSessionId
+            && (r.deliveryStatus === 'accepted' || r.deliveryStatus === 'delivered' || r.deliveryStatus === 'queued'),
+        );
+        for (const r of replies) {
+          explicitReplies.push({
+            targetSessionId: r.recipientSessionId,
+            replyToMessageIds: [...new Set([...r.replyToMessageIds, canonIn, entry.clientId])],
+            delivered: true,
+          });
+        }
+      }
+
       const attribution = params.deliveredTurn
         ? evaluateOrcaTurnAttribution({
             snapshot: params.deliveredTurn,
-            explicitReplies: [],
+            explicitReplies,
             hasExecutableFollowUp: false,
             hasExplicitLeadReport: false,
           })
@@ -2425,12 +2849,17 @@ export function createOrcaPeerCollabHub(deps: OrcaPeerCollabHubDeps): OrcaPeerCo
         }
       }
 
-      const graphData = await deps.store.listTeamPeerGraph({ teamId });
-      const graph = analyzeTeamPeerGraph(graphData.links, graphData.messages);
+      const graphData = await deps.store.listTeamPeerGraph({ teamId, mode: 'wait' });
+      const graph = analyzeTeamPeerGraph(
+        graphData.links,
+        graphData.messages,
+        graphData.closedByNoticeQuestionIds,
+      );
       const cycles = graph.detectIdleMutualWaitCycles(roster);
       const mutualKeys = await emitMutualWaitNotices(roster, cycles).catch(() => []);
       notifiedMutualWaitKeys.push(...mutualKeys);
       const mutualQIds = new Set<string>(cycles.flatMap((c) => c.questions.map((q) => q.id)));
+      const activeReachable = graph.computeActiveReachableNodes(roster);
 
       if (deps.dispatchHostNotice) {
         const workerBySession = new Map(roster.workers.map((w) => [w.sessionId, w]));
@@ -2453,17 +2882,7 @@ export function createOrcaPeerCollabHub(deps: OrcaPeerCollabHubDeps): OrcaPeerCo
             || msg.linkEpoch !== activeEpoch;
           const recipientIdleNoFollowUp =
             !recipientGoneOrDisconnected
-            && !sessionHasAnyPendingWork(msg.recipientSessionId)
-            && !graphData.messages.some(
-              (down) =>
-                down.channelKind === 'peer'
-                && down.expectsReply
-                && down.senderSessionId === msg.recipientSessionId
-                && (
-                  graph.classifyOutgoingWait(down) === 'awaiting_reply'
-                  || graph.classifyOutgoingWait(down) === 'reply_queued'
-                ),
-            );
+            && !activeReachable.has(msg.recipientSessionId);
           if (!recipientGoneOrDisconnected && !recipientIdleNoFollowUp) continue;
           const kind = recipientGoneOrDisconnected ? 'peer_unavailable_unanswered' : 'peer_missing_reply';
           const clientId = recipientGoneOrDisconnected
@@ -2527,9 +2946,13 @@ export function createOrcaPeerCollabHub(deps: OrcaPeerCollabHubDeps): OrcaPeerCo
 
     const notifiedWaitQuestionIds: string[] = [];
     if (deps.dispatchHostNotice) {
-      const graphData = await deps.store.listTeamPeerGraph({ teamId: params.teamId }).catch(() => null);
+      const graphData = await deps.store.listTeamPeerGraph({ teamId: params.teamId, mode: 'wait' }).catch(() => null);
       if (graphData) {
-        const graph = analyzeTeamPeerGraph(graphData.links, graphData.messages);
+        const graph = analyzeTeamPeerGraph(
+          graphData.links,
+          graphData.messages,
+          graphData.closedByNoticeQuestionIds,
+        );
         for (const msg of graphData.messages) {
           if (
             msg.channelKind !== 'peer'

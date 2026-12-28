@@ -18,6 +18,7 @@ export function createHostProductTurn(deps: {
   getBoundSession: (sessionId: string) => Session | undefined;
   touchActivity?: (sessionId: string, atMs: number, skipActiveGoal: boolean) => Promise<void>;
   getOrcaTeam?(): OrcaTeamService | undefined;
+  isPeerCollabEnabled?(): boolean;
   log: { warn(message: string): void };
 }) {
   const workerTerminal = Symbol('worker terminal');
@@ -26,9 +27,27 @@ export function createHostProductTurn(deps: {
     settled: boolean;
   } };
   const gate = createDeferredProductTurnFailureGate();
+  const workerStartTails = new Map<string, Promise<void>>();
   const listActivity = new SessionListActivityTracker((sessionId, atMs) => {
     void deps.touchActivity?.(sessionId, atMs, true);
   });
+
+  function noteWorkerTurnStarted(sessionId: string): void {
+    if (deps.isPeerCollabEnabled?.() !== true || !isKnownOrcaWorkerSession(sessionId)) return;
+    const team = deps.getOrcaTeam?.();
+    if (!team) return;
+    const prev = workerStartTails.get(sessionId) ?? Promise.resolve();
+    const next = prev
+      .catch(() => undefined)
+      .then(() => team.handleWorkerTurnStarted(sessionId))
+      .catch(() => undefined);
+    workerStartTails.set(sessionId, next);
+    void next.finally(() => {
+      if (workerStartTails.get(sessionId) === next) {
+        workerStartTails.delete(sessionId);
+      }
+    });
+  }
 
   function isCurrentOwner(owner: ProductTurnFailureOwner): boolean {
     const bound = deps.getBoundSession(owner.sessionId);
@@ -41,13 +60,17 @@ export function createHostProductTurn(deps: {
     }
   }
 
-  const settleWorker = (owner: OrcaTurnOwner) => {
+  const settleWorker = async (owner: OrcaTurnOwner) => {
     const state = owner[workerTerminal];
     if (!state || state.settled) return;
     state.settled = true;
     const team = deps.getOrcaTeam?.();
     if (!team) return;
     const terminal = state.terminal;
+    const pendingStart = workerStartTails.get(terminal.sessionId);
+    if (pendingStart) {
+      await pendingStart.catch(() => undefined);
+    }
     team.noteWorkerProductTerminal(terminal.capture);
     return team.handleWorkerTerminalTurn({
       ...terminal,
@@ -64,6 +87,7 @@ export function createHostProductTurn(deps: {
 
   return {
     listActivity,
+    noteWorkerTurnStarted,
     capture(
       session: Session,
       event: AgentEvent,

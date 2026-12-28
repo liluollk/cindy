@@ -128,6 +128,7 @@ interface DesktopPr4HarnessOptions {
   dbPath?: string;
   onWrapTx?: (args: OrcaPeerCollabTxArgs) => void | Promise<void>;
   onSteerToAgent?: (sessionId: string, text: string, sendOpts: Record<string, unknown>) => void | Promise<void>;
+  onDispatchHostNotice?: (params: { clientId: string; targetSessionId: string }) => void | Promise<void>;
   sendAutoBridgeOverride?: (params: {
     leadSessionId: string;
     message: string;
@@ -145,10 +146,21 @@ function createDesktopPr4Harness(opts: DesktopPr4HarnessOptions = {}) {
 
   let enabled = opts.enabled ?? true;
   const txLog: string[] = [];
+  const graphReadStats: Array<{ mode: string; rows: number; bodyBytes: number }> = [];
+  const sendOptionsLog: Array<{ sid: string; clientId: string; toolsDisabled: boolean | undefined; path: 'direct' | 'queued' }> = [];
   const store = createOrcaPeerCollabStore(async (txArgs) => {
     txLog.push(txArgs.action);
     if (opts.onWrapTx) await opts.onWrapTx(txArgs);
-    return runOrcaPeerCollabTransaction(rawDb, txArgs);
+    const res = runOrcaPeerCollabTransaction(rawDb, txArgs);
+    if (txArgs.action === 'listTeamPeerGraph' && res.ok) {
+      const msgs = res.messages ?? [];
+      graphReadStats.push({
+        mode: txArgs.mode ?? 'full',
+        rows: msgs.length,
+        bodyBytes: msgs.reduce((sum, m) => sum + m.body.length, 0),
+      });
+    }
+    return res;
   });
 
   const busySessions = new Set<string>();
@@ -202,6 +214,7 @@ function createDesktopPr4Harness(opts: DesktopPr4HarnessOptions = {}) {
 
   let hub!: OrcaPeerCollabHub;
   let team!: OrcaTeamService;
+  let dispatcher!: ReturnType<typeof createOrcaInterAgentDispatcher>;
 
   const liveSessions = new Map<string, {
     id: string;
@@ -280,6 +293,7 @@ function createDesktopPr4Harness(opts: DesktopPr4HarnessOptions = {}) {
       const gen = bumpGeneration(sid);
       sendOpts.onVendorTurnReserved?.(gen);
       busySessions.add(sid);
+      sendOptionsLog.push({ sid, clientId, toolsDisabled: sendOpts.toolsDisabled, path: 'queued' });
       await persistUserMessage(sid, { clientId, content: text });
       await sendOpts.persistUserMessage?.onPersisted?.();
       const list = deliveredTurns.get(sid) ?? [];
@@ -324,6 +338,12 @@ function createDesktopPr4Harness(opts: DesktopPr4HarnessOptions = {}) {
     verifyRestoredPeerQueueItems: (sid, items) => hub.verifyRestoredPeerQueueItems(sid, items),
     validatePeerDequeue: (sid, item, mode) => hub.validatePeerDequeue(sid, item, mode),
     onDispatchedUserTurn: async (sid, item) => {
+      await dispatcher.runQueuedOrcaInterAgentAcceptedCallback(sid, item);
+      await dispatcher.settleQueuedOrcaInterAgentAcceptedCallback(
+        sid,
+        { persistUserMessage: { clientId: item.clientId } } as never,
+        { kind: 'session-dispatch', dispatched: true, source: 'test' },
+      );
       await hub.confirmPeerMessageDelivered({ sessionId: sid, item, mode: 'turn' });
     },
     onSteerAccepted: async (sid, item) => {
@@ -349,7 +369,7 @@ function createDesktopPr4Harness(opts: DesktopPr4HarnessOptions = {}) {
     },
   });
 
-  const dispatcher = createOrcaInterAgentDispatcher({
+  dispatcher = createOrcaInterAgentDispatcher({
     planOrcaRosterNote: async () => null,
     createId: () => `orc_${randomUUID().slice(0, 12)}`,
     getSessionMeta: async (sid) => ({ id: sid }),
@@ -374,6 +394,8 @@ function createDesktopPr4Harness(opts: DesktopPr4HarnessOptions = {}) {
         coordinator.rememberDirectWorkerInput(runtime, generation, item, signal),
     },
     useHostSendTransaction: true,
+    steerControlInput: (sid, item, expectedTurn) =>
+      coordinator.steerControlInput(sid, { item }, expectedTurn),
     steerControlInputWithOutcome: (sid, item, expectedTurn) =>
       coordinator.steerControlInputWithOutcome(sid, { item }, expectedTurn),
     checkPeerDeliveryReceipt: (sid, clientId) => coordinator.checkPeerDeliveryReceipt(sid, clientId),
@@ -408,6 +430,7 @@ function createDesktopPr4Harness(opts: DesktopPr4HarnessOptions = {}) {
       const gen = bumpGeneration(params.targetSessionId);
       await params.onAccepted?.();
       busySessions.add(params.targetSessionId);
+      sendOptionsLog.push({ sid: params.targetSessionId, clientId: params.clientId, toolsDisabled: undefined, path: 'direct' });
       await persistUserMessage(params.targetSessionId, { clientId: params.clientId, content: params.persistedContent });
       const list = deliveredTurns.get(params.targetSessionId) ?? [];
       list.push({ clientId: params.clientId, text: params.message, turnGeneration: gen, mode: 'turn' });
@@ -496,20 +519,24 @@ function createDesktopPr4Harness(opts: DesktopPr4HarnessOptions = {}) {
           context: `peer/${params.senderSessionId}/${params.targetSessionId}`,
         },
       }),
-    dispatchHostNotice: (params) =>
-      dispatcher.dispatchOrEnqueueOrcaInterAgentMessage({
+    dispatchHostNotice: async (params) => {
+      if (opts.onDispatchHostNotice) {
+        await opts.onDispatchHostNotice({ clientId: params.clientId, targetSessionId: params.targetSessionId });
+      }
+      return dispatcher.dispatchOrEnqueueOrcaInterAgentMessage({
         targetSessionId: params.targetSessionId,
         rawContent: params.rawContent,
         initialTaskClientId: params.clientId,
         source: params.targetRole === 'lead' ? 'worker' : 'lead',
         senderLabel: params.senderLabel,
         ...(params.senderSessionId ? { senderSessionId: params.senderSessionId } : {}),
-        followUpEvent: { agentText: params.agentText },
+        followUpEvent: { agentText: params.agentText, preserveTools: true },
         meta: {
           source: 'test/pr4-notice',
           context: params.context,
         },
-      }),
+      });
+    },
     isSessionWorking: (sid) => busySessions.has(sid) || Boolean(coordinator.getProjection(sid).turnInProgress),
     resumeWorkerQueueForRecovery: (sid) => coordinator.resumeRestoredQueueForStartup(sid),
     awaitQueuePersistence: awaitAgentInputQueueSnapshotPersistence,
@@ -789,6 +816,8 @@ function createDesktopPr4Harness(opts: DesktopPr4HarnessOptions = {}) {
     rawDb,
     store,
     txLog,
+    graphReadStats,
+    sendOptionsLog,
     coordinator,
     dispatcher,
     hub,
@@ -2002,5 +2031,854 @@ describe('Orca peer collab AutoBridge, restart recovery, and 4-worker integratio
       .prepare(`SELECT delivery_status FROM orca_team_messages WHERE id = ?`)
       .get(uncMsgId) as { delivery_status: string };
     expect(reconciledRow.delivery_status).toBe('accepted');
+  });
+
+  it('4.02-C review: Desktop auto-attributes omitted assignmentId across live and restart, avoids pure-peer/multi-assignment guessing, and allows same-assignment merge', async () => {
+    const dbDir = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-pr4-402-rev-'));
+    const dbPath = path.join(dbDir, 'pr4.sqlite');
+    disposers.push(async () => fs.rmSync(dbDir, { recursive: true, force: true }));
+
+    const h1 = createDesktopPr4Harness({ dbPath });
+    disposers.push(() => h1.dispose(true));
+    seedTeam(h1.rawDb, 'team-dr402', 'lead-dr402', [
+      { workerId: 'wd4-a', sessionId: 'sd4-a', label: 'Alpha' },
+      { workerId: 'wd4-b', sessionId: 'sd4-b', label: 'Beta' },
+      { workerId: 'wd4-c', sessionId: 'sd4-c', label: 'Gamma' },
+    ]);
+    await h1.hub.setTeamLinks({
+      teamId: 'team-dr402',
+      actor: 'lead',
+      changes: [
+        { memberASessionId: 'sd4-a', memberBSessionId: 'sd4-b', action: 'connect' },
+        { memberASessionId: 'sd4-b', memberBSessionId: 'sd4-c', action: 'connect' },
+      ],
+    });
+
+    const assign1 = await h1.team.sendToWorker({
+      callerLeadSessionId: 'lead-dr402',
+      targetSessionId: 'sd4-a',
+      message: 'Assignment A needing Beta',
+    });
+    expect(assign1.ok).toBe(true);
+    const idA = (h1.deliveredTurns.get('sd4-a') ?? []).at(-1)!.clientId;
+
+    const qLive = await h1.hub.sendPeerMessage({
+      senderSessionId: 'sd4-a',
+      recipientSessionId: 'sd4-b',
+      requestId: 'dr402-q-live',
+      body: 'Question omitting assignmentId',
+    });
+    expect(qLive.ok).toBe(true);
+    if (!qLive.ok) throw new Error('expected qLive');
+    expect(qLive.message.assignmentId).toBe(idA);
+
+    const purePeerQ = await h1.hub.sendPeerMessage({
+      senderSessionId: 'sd4-b',
+      recipientSessionId: 'sd4-c',
+      requestId: 'dr402-pure-peer',
+      body: 'Pure peer without Lead assignment',
+    });
+    expect(purePeerQ.ok).toBe(true);
+    if (!purePeerQ.ok) throw new Error('expected purePeerQ');
+    expect(purePeerQ.message.assignmentId).toBeNull();
+    expect(h1.team.getWorkerPendingLeadAssignments('sd4-b')).toHaveLength(0);
+
+    await h1.completeTurn('sd4-a', 'Waiting on Beta');
+    expect(h1.team.getWorkerPendingLeadAssignments('sd4-a').find((a) => a.assignmentId === idA)?.status).toBe('waiting_peer');
+    expect(h1.autoBridgeCalls).toHaveLength(0);
+    await h1.dispose(true);
+
+    const h2 = createDesktopPr4Harness({ dbPath });
+    disposers.push(() => h2.dispose(true));
+    const reply = await h2.hub.sendPeerMessage({
+      senderSessionId: 'sd4-b',
+      recipientSessionId: 'sd4-a',
+      requestId: 'dr402-r-live',
+      messageKind: 'reply',
+      expectsReply: false,
+      replyToMessageIds: [qLive.message.id],
+      body: 'Beta answer after restart',
+    });
+    expect(reply.ok).toBe(true);
+    await h2.completeTurn('sd4-a', 'FINAL_DR402_RESTART');
+    expect(h2.autoBridgeCalls.filter((c) => c.message.includes('FINAL_DR402_RESTART'))).toHaveLength(1);
+    expect(h2.team.getWorkerPendingLeadAssignments('sd4-a').find((a) => a.assignmentId === idA)?.status).toBe('settled');
+
+    h2.busySessions.add('sd4-b');
+    const assign2 = await h2.team.sendToWorker({
+      callerLeadSessionId: 'lead-dr402',
+      targetSessionId: 'sd4-a',
+      message: 'Assignment A2 for same-assignment merge',
+    });
+    expect(assign2.ok).toBe(true);
+    const idA2 = (h2.deliveredTurns.get('sd4-a') ?? []).at(-1)!.clientId;
+    const m1 = await h2.hub.sendPeerMessage({
+      senderSessionId: 'sd4-a',
+      recipientSessionId: 'sd4-b',
+      requestId: 'dr402-m1',
+      body: 'Part 1',
+    });
+    const m2 = await h2.hub.sendPeerMessage({
+      senderSessionId: 'sd4-a',
+      recipientSessionId: 'sd4-b',
+      requestId: 'dr402-m2',
+      body: 'Part 2',
+    });
+    const mOther = await h2.hub.sendPeerMessage({
+      senderSessionId: 'sd4-a',
+      recipientSessionId: 'sd4-b',
+      requestId: 'dr402-m-other',
+      assignmentId: 'explicit-other-assign',
+      body: 'Different assignment',
+    });
+    expect(m1.ok && m2.ok && mOther.ok).toBe(true);
+    if (!m1.ok || !m2.ok || !mOther.ok) throw new Error('expected m1/m2/mOther');
+    expect(m1.message.assignmentId).toBe(idA2);
+    expect(m2.message.assignmentId).toBe(idA2);
+
+    const diffMerge = await h2.hub.mergePeerQueuedMessages({
+      callerSessionId: 'sd4-a',
+      targetSessionId: 'sd4-b',
+      messageIds: [m2.message.id, mOther.message.id],
+      mergedBody: 'Reject diff assignment',
+    });
+    expect(diffMerge.ok).toBe(false);
+    if (!diffMerge.ok) expect(diffMerge.errorCode).toBe('INDEPENDENT_ASSIGNMENT');
+
+    const sameMerge = await h2.hub.mergePeerQueuedMessages({
+      callerSessionId: 'sd4-a',
+      targetSessionId: 'sd4-b',
+      messageIds: [m1.message.id, m2.message.id],
+      mergedBody: 'Merged Part 1 + Part 2',
+    });
+    expect(sameMerge.ok).toBe(true);
+  });
+
+  it('4.03-C & 4.05-C review: Desktop Lead steer supplement (ON & OFF), cancel/merge queued Lead assignments, and retryLastError ID replacement', async () => {
+    const h = createDesktopPr4Harness();
+    disposers.push(() => h.dispose());
+    seedTeam(h.rawDb, 'team-dr403', 'lead-dr403', [
+      { workerId: 'wd3-m', sessionId: 'sd3-m', label: 'Main' },
+      { workerId: 'wd3-p', sessionId: 'sd3-p', label: 'Peer' },
+    ]);
+
+    const a1 = await h.team.sendToWorker({
+      callerLeadSessionId: 'lead-dr403',
+      targetSessionId: 'sd3-m',
+      message: 'Task A',
+    });
+    expect(a1.ok).toBe(true);
+    const s1 = await h.team.sendToWorker({
+      callerLeadSessionId: 'lead-dr403',
+      targetSessionId: 'sd3-m',
+      message: 'Supplement: Linux only',
+      delivery: 'steer',
+    });
+    expect(s1).toMatchObject({ ok: true, wakeKind: 'steered' });
+    await h.completeTurn('sd3-m', 'FINAL_STEER_ON');
+    expect(h.autoBridgeCalls.filter((c) => c.message.includes('FINAL_STEER_ON'))).toHaveLength(1);
+    expect(h.autoBridgeCalls.some((c) => c.message.includes('shared turn covering multiple assignments'))).toBe(false);
+    expect(h.team.getWorkerPendingLeadAssignments('sd3-m').map((a) => a.status)).toEqual(['settled']);
+    expect(h.team.hasPendingWorkerReport('sd3-m')).toBe(false);
+
+    await h.team.sendToWorker({ callerLeadSessionId: 'lead-dr403', targetSessionId: 'sd3-m', message: 'Task W1' });
+    await h.team.sendToWorker({ callerLeadSessionId: 'lead-dr403', targetSessionId: 'sd3-m', message: 'Task W2 cancel' });
+    const cancelId = h.coordinator.getQueueControlSnapshot('sd3-m').pendingQueue[0]!.clientId;
+    const cancelled = await h.team.cancelWorkerQueuedMessage({
+      callerLeadSessionId: 'lead-dr403',
+      workerRef: 'wd3-m',
+      queuedMessageId: cancelId,
+    });
+    expect(cancelled.ok).toBe(true);
+    await h.completeTurn('sd3-m', 'FINAL_W1');
+    expect(h.team.hasPendingWorkerReport('sd3-m')).toBe(false);
+    expect(h.team.getWorkerPendingLeadAssignments('sd3-m').some((a) => a.assignmentId === cancelId)).toBe(false);
+
+    await h.team.sendToWorker({ callerLeadSessionId: 'lead-dr403', targetSessionId: 'sd3-m', message: 'Task M1' });
+    await h.team.sendToWorker({ callerLeadSessionId: 'lead-dr403', targetSessionId: 'sd3-m', message: 'Task M2' });
+    await h.team.sendToWorker({ callerLeadSessionId: 'lead-dr403', targetSessionId: 'sd3-m', message: 'Task M3' });
+    const mergeIds = h.coordinator.getQueueControlSnapshot('sd3-m').pendingQueue.map((i) => i.clientId);
+    const merged = await h.team.mergeWorkerQueuedMessages({
+      callerLeadSessionId: 'lead-dr403',
+      workerRef: 'wd3-m',
+      queuedMessageIds: mergeIds,
+      message: 'M2+M3',
+    });
+    expect(merged.ok).toBe(true);
+    await h.completeTurn('sd3-m', 'FINAL_M1');
+    await settleUntil(() => h.busySessions.has('sd3-m'), 'sd3-m dequeued M2+M3');
+    await h.completeTurn('sd3-m', 'FINAL_M23');
+    expect(h.autoBridgeCalls.filter((c) => c.message.includes('FINAL_M23'))).toHaveLength(1);
+    expect(h.team.hasPendingWorkerReport('sd3-m')).toBe(false);
+    expect(h.team.getWorkerPendingLeadAssignments('sd3-m').some((a) => a.assignmentId === mergeIds[1])).toBe(false);
+
+    await h.team.sendToWorker({ callerLeadSessionId: 'lead-dr403', targetSessionId: 'sd3-m', message: 'Task R1' });
+    await h.team.sendToWorker({ callerLeadSessionId: 'lead-dr403', targetSessionId: 'sd3-m', message: 'Task R2 retry' });
+    const r2OrigId = h.coordinator.getQueueControlSnapshot('sd3-m').pendingQueue[0]!.clientId;
+    await h.completeTurn('sd3-m', 'FINAL_R1');
+    await settleUntil(() => h.busySessions.has('sd3-m'), 'sd3-m dequeued R2');
+    h.busySessions.delete('sd3-m');
+    h.coordinator.onTurnEvent('sd3-m', 'error', 'transient');
+    await h.coordinator.retryLastError('sd3-m');
+    await settleUntil(() => h.busySessions.has('sd3-m'), 'sd3-m retried R2');
+    const retriedId = (h.deliveredTurns.get('sd3-m') ?? []).at(-1)!.clientId;
+    expect(retriedId).not.toBe(r2OrigId);
+    await h.completeTurn('sd3-m', 'FINAL_R2_RETRIED');
+    expect(h.autoBridgeCalls.filter((c) => c.message.includes('FINAL_R2_RETRIED'))).toHaveLength(1);
+    const afterRetry = h.team.getWorkerPendingLeadAssignments('sd3-m');
+    expect(afterRetry.find((a) => a.assignmentId === r2OrigId)?.status).toBe('settled');
+    expect(afterRetry.some((a) => a.assignmentId === retriedId)).toBe(false);
+    expect(h.team.hasPendingWorkerReport('sd3-m')).toBe(false);
+
+    const hOff = createDesktopPr4Harness({ enabled: false });
+    disposers.push(() => hOff.dispose());
+    seedTeam(hOff.rawDb, 'team-dr403-off', 'lead-dr403-off', [
+      { workerId: 'wd3-off', sessionId: 'sd3-off', label: 'OffMain' },
+    ]);
+    await hOff.team.sendToWorker({ callerLeadSessionId: 'lead-dr403-off', targetSessionId: 'sd3-off', message: 'Legacy Task A' });
+    hOff.rawDb.prepare(`UPDATE orca_workers SET status = 'running' WHERE id = 'wd3-off'`).run();
+    const sOff = await hOff.team.sendToWorker({
+      callerLeadSessionId: 'lead-dr403-off',
+      targetSessionId: 'sd3-off',
+      message: 'Legacy supplement',
+      delivery: 'steer',
+    });
+    expect(sOff).toMatchObject({ ok: true, wakeKind: 'steered' });
+    hOff.rawDb.prepare(`UPDATE orca_workers SET status = 'running' WHERE id = 'wd3-off'`).run();
+    await hOff.completeTurn('sd3-off', 'FINAL_LEGACY_OFF');
+    expect(hOff.autoBridgeCalls.filter((c) => c.message.includes('FINAL_LEGACY_OFF'))).toHaveLength(1);
+  });
+
+  it('4.06-C & 4.07-C review: Desktop clears revision chain R3->R2->R1, preserves parallel branch, notifies branch tip only, handles C2->A, Rboth, and Rlate', async () => {
+    const dbDir = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-pr4-406-rev-'));
+    const dbPath = path.join(dbDir, 'pr4.sqlite');
+    disposers.push(async () => fs.rmSync(dbDir, { recursive: true, force: true }));
+
+    const h1 = createDesktopPr4Harness({ dbPath });
+    disposers.push(() => h1.dispose(true));
+    seedTeam(h1.rawDb, 'team-dr406', 'lead-dr406', [
+      { workerId: 'wd6-qa', sessionId: 'sd6-qa', label: 'QA' },
+      { workerId: 'wd6-lin', sessionId: 'sd6-lin', label: 'Linux' },
+      { workerId: 'wd6-win', sessionId: 'sd6-win', label: 'Windows' },
+    ]);
+    await h1.hub.setTeamLinks({
+      teamId: 'team-dr406',
+      actor: 'lead',
+      changes: [
+        { memberASessionId: 'sd6-qa', memberBSessionId: 'sd6-lin', action: 'connect' },
+        { memberASessionId: 'sd6-qa', memberBSessionId: 'sd6-win', action: 'connect' },
+      ],
+    });
+
+    const mA = await h1.hub.sendPeerMessage({
+      senderSessionId: 'sd6-lin',
+      recipientSessionId: 'sd6-qa',
+      requestId: 'dr406-A',
+      messageKind: 'notice',
+      expectsReply: false,
+      body: 'A v1',
+    });
+    if (!mA.ok) throw new Error('expected mA');
+    await h1.completeTurn('sd6-qa', 'Noted A');
+    const r1 = await h1.hub.recordLeadReportAdoption({
+      teamId: 'team-dr406',
+      reporterSessionId: 'sd6-qa',
+      leadSessionId: 'lead-dr406',
+      reportId: 'R1',
+      adoptedMessageIds: [mA.message.id],
+      summary: 'R1',
+    });
+    if (!r1.ok) throw new Error('expected r1');
+    const mC1 = await h1.hub.sendPeerMessage({
+      senderSessionId: 'sd6-lin',
+      recipientSessionId: 'sd6-qa',
+      requestId: 'dr406-C1',
+      messageKind: 'correction',
+      expectsReply: false,
+      correctsMessageId: mA.message.id,
+      body: 'C1 v2',
+    });
+    if (!mC1.ok) throw new Error('expected mC1');
+    h1.finishLeadTurn('lead-dr406');
+    while (h1.busySessions.has('sd6-qa')) await h1.completeTurn('sd6-qa', 'Noted');
+
+    const r2 = await h1.hub.recordLeadReportAdoption({
+      teamId: 'team-dr406',
+      reporterSessionId: 'sd6-qa',
+      leadSessionId: 'lead-dr406',
+      reportId: 'R2',
+      adoptedMessageIds: [mC1.message.id],
+      correctsMessageId: r1.message.id,
+      summary: 'R2',
+    });
+    if (!r2.ok) throw new Error('expected r2');
+    const leadBeforeC2 = (h1.deliveredTurns.get('lead-dr406') ?? []).length;
+    const mC2 = await h1.hub.sendPeerMessage({
+      senderSessionId: 'sd6-lin',
+      recipientSessionId: 'sd6-qa',
+      requestId: 'dr406-C2',
+      messageKind: 'correction',
+      expectsReply: false,
+      correctsMessageId: mC1.message.id,
+      body: 'C2 v3',
+    });
+    if (!mC2.ok) throw new Error('expected mC2');
+    const leadAfterC2 = (h1.deliveredTurns.get('lead-dr406') ?? []).slice(leadBeforeC2);
+    expect(leadAfterC2).toHaveLength(1);
+    expect(leadAfterC2[0]!.text).toContain('report_id: R2');
+    expect(leadAfterC2[0]!.text).not.toContain('report_id: R1');
+    h1.finishLeadTurn('lead-dr406');
+    while (h1.busySessions.has('sd6-qa')) await h1.completeTurn('sd6-qa', 'Noted');
+
+    const r3 = await h1.hub.recordLeadReportAdoption({
+      teamId: 'team-dr406',
+      reporterSessionId: 'sd6-qa',
+      leadSessionId: 'lead-dr406',
+      reportId: 'R3',
+      adoptedMessageIds: [mC2.message.id],
+      correctsMessageId: r2.message.id,
+      summary: 'R3',
+    });
+    expect(r3.ok).toBe(true);
+    const allChain = await h1.hub.listPendingReportReviews({ teamId: 'team-dr406' });
+    expect(allChain.reviews.map((r) => [r.report.requestId, r.pendingCorrections.length])).toEqual([
+      ['R1', 0],
+      ['R2', 0],
+      ['R3', 0],
+    ]);
+
+    const mDirectBase = await h1.hub.sendPeerMessage({
+      senderSessionId: 'sd6-lin',
+      recipientSessionId: 'sd6-qa',
+      requestId: 'dr406-direct-base',
+      messageKind: 'notice',
+      expectsReply: false,
+      body: 'Direct base v1',
+    });
+    if (!mDirectBase.ok) throw new Error('expected mDirectBase');
+    while (h1.busySessions.has('sd6-qa')) await h1.completeTurn('sd6-qa', 'Noted DirectBase');
+    const rDirect1 = await h1.hub.recordLeadReportAdoption({
+      teamId: 'team-dr406',
+      reporterSessionId: 'sd6-qa',
+      leadSessionId: 'lead-dr406',
+      reportId: 'Rdirect1',
+      adoptedMessageIds: [mDirectBase.message.id],
+      summary: 'Rdirect1',
+    });
+    expect(rDirect1.ok).toBe(true);
+    const mC2Direct = await h1.hub.sendPeerMessage({
+      senderSessionId: 'sd6-lin',
+      recipientSessionId: 'sd6-qa',
+      requestId: 'dr406-C2-directA',
+      messageKind: 'correction',
+      expectsReply: false,
+      correctsMessageId: mDirectBase.message.id,
+      body: 'Direct correction on base',
+    });
+    expect(mC2Direct.ok).toBe(true);
+    h1.finishLeadTurn('lead-dr406');
+    while (h1.busySessions.has('sd6-qa')) await h1.completeTurn('sd6-qa', 'Noted C2Direct');
+    expect((await h1.hub.listPendingReportReviews({ teamId: 'team-dr406', reportId: 'Rdirect1' })).reviews[0]?.pendingCorrections).toHaveLength(1);
+
+    const rBoth = await h1.hub.recordLeadReportAdoption({
+      teamId: 'team-dr406',
+      reporterSessionId: 'sd6-qa',
+      leadSessionId: 'lead-dr406',
+      reportId: 'Rboth',
+      adoptedMessageIds: [mA.message.id, mC2.message.id],
+      summary: 'Rboth',
+    });
+    expect(rBoth.ok).toBe(true);
+    expect((await h1.hub.listPendingReportReviews({ teamId: 'team-dr406', reportId: 'Rboth' })).reviews[0]?.pendingCorrections).toHaveLength(0);
+
+    const mWin = await h1.hub.sendPeerMessage({
+      senderSessionId: 'sd6-win',
+      recipientSessionId: 'sd6-qa',
+      requestId: 'dr406-W',
+      messageKind: 'notice',
+      expectsReply: false,
+      body: 'Win v1',
+    });
+    if (!mWin.ok) throw new Error('expected mWin');
+    while (h1.busySessions.has('sd6-qa')) await h1.completeTurn('sd6-qa', 'Noted');
+    const rPar1 = await h1.hub.recordLeadReportAdoption({
+      teamId: 'team-dr406',
+      reporterSessionId: 'sd6-qa',
+      leadSessionId: 'lead-dr406',
+      reportId: 'Rpar1',
+      adoptedMessageIds: [mWin.message.id],
+      summary: 'Rpar1',
+    });
+    if (!rPar1.ok) throw new Error('expected rPar1');
+    const rPar2 = await h1.hub.recordLeadReportAdoption({
+      teamId: 'team-dr406',
+      reporterSessionId: 'sd6-qa',
+      leadSessionId: 'lead-dr406',
+      reportId: 'Rpar2',
+      adoptedMessageIds: [mWin.message.id],
+      correctsMessageId: rPar1.message.id,
+      summary: 'Rpar2 sibling still stale',
+    });
+    expect(rPar2.ok).toBe(true);
+    const mWinC1 = await h1.hub.sendPeerMessage({
+      senderSessionId: 'sd6-win',
+      recipientSessionId: 'sd6-qa',
+      requestId: 'dr406-WC1',
+      messageKind: 'correction',
+      expectsReply: false,
+      correctsMessageId: mWin.message.id,
+      body: 'Win v2',
+    });
+    if (!mWinC1.ok) throw new Error('expected mWinC1');
+    h1.finishLeadTurn('lead-dr406');
+    while (h1.busySessions.has('sd6-qa')) await h1.completeTurn('sd6-qa', 'Noted WinC1');
+    const rPar3 = await h1.hub.recordLeadReportAdoption({
+      teamId: 'team-dr406',
+      reporterSessionId: 'sd6-qa',
+      leadSessionId: 'lead-dr406',
+      reportId: 'Rpar3',
+      adoptedMessageIds: [mWinC1.message.id],
+      correctsMessageId: rPar1.message.id,
+      summary: 'Rpar3 clears Rpar1 only, not parallel sibling Rpar2',
+    });
+    expect(rPar3.ok).toBe(true);
+    const parState = await h1.hub.listPendingReportReviews({ teamId: 'team-dr406' });
+    expect(parState.reviews.find((r) => r.report.requestId === 'Rpar1')?.pendingCorrections).toHaveLength(0);
+    expect(parState.reviews.find((r) => r.report.requestId === 'Rpar2')?.pendingCorrections).toHaveLength(1);
+    expect(parState.reviews.find((r) => r.report.requestId === 'Rpar3')?.pendingCorrections).toHaveLength(0);
+
+    const leadBeforeLate = (h1.deliveredTurns.get('lead-dr406') ?? []).length;
+    await h1.hub.recordLeadReportAdoption({
+      teamId: 'team-dr406',
+      reporterSessionId: 'sd6-qa',
+      leadSessionId: 'lead-dr406',
+      reportId: 'Rlate',
+      adoptedMessageIds: [mWin.message.id],
+      summary: 'Rlate',
+    });
+    expect((h1.deliveredTurns.get('lead-dr406') ?? []).slice(leadBeforeLate).some((t) => t.text.includes('report_id: Rlate'))).toBe(true);
+    await h1.dispose(true);
+
+    const h2 = createDesktopPr4Harness({ dbPath });
+    disposers.push(() => h2.dispose(true));
+    const afterRestart = await h2.hub.listPendingReportReviews({ teamId: 'team-dr406' });
+    expect(afterRestart.reviews.find((r) => r.report.requestId === 'R1')?.pendingCorrections).toHaveLength(0);
+    expect(afterRestart.reviews.find((r) => r.report.requestId === 'R2')?.pendingCorrections).toHaveLength(0);
+    expect(afterRestart.reviews.find((r) => r.report.requestId === 'Rboth')?.pendingCorrections).toHaveLength(0);
+    expect(afterRestart.reviews.find((r) => r.report.requestId === 'Rlate')?.pendingCorrections).toHaveLength(1);
+    const rec = await h2.hub.recoverPeerCollabOnStartup({ teamId: 'team-dr406' });
+    expect(rec.notifiedReviewKeys.some((k) => k.startsWith(`${r1.message.id}:`) || k.startsWith(`${r2.message.id}:`))).toBe(false);
+    expect(h2.deliveredTurns.get('lead-dr406') ?? []).toHaveLength(0);
+  });
+
+  it('4.04-C & 4.09-C review: Desktop dual-question fallback closure across restart, partial explicit reply, reverse question, active downstream C, and explicit user pause across restart', async () => {
+    const dbDir = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-pr4-409-rev-'));
+    const dbPath = path.join(dbDir, 'pr4.sqlite');
+    disposers.push(async () => fs.rmSync(dbDir, { recursive: true, force: true }));
+
+    const h1 = createDesktopPr4Harness({ dbPath });
+    disposers.push(() => h1.dispose(true));
+    seedTeam(h1.rawDb, 'team-dr409', 'lead-dr409', [
+      { workerId: 'wd9-a', sessionId: 'sd9-a', label: 'Alice' },
+      { workerId: 'wd9-b', sessionId: 'sd9-b', label: 'Bob' },
+      { workerId: 'wd9-c', sessionId: 'sd9-c', label: 'Carol' },
+    ]);
+    await h1.hub.setTeamLinks({
+      teamId: 'team-dr409',
+      actor: 'lead',
+      changes: [
+        { memberASessionId: 'sd9-a', memberBSessionId: 'sd9-b', action: 'connect' },
+        { memberASessionId: 'sd9-a', memberBSessionId: 'sd9-c', action: 'connect' },
+      ],
+    });
+
+    await h1.team.sendToWorker({ callerLeadSessionId: 'lead-dr409', targetSessionId: 'sd9-a', message: 'Dual task' });
+    const idDual = (h1.deliveredTurns.get('sd9-a') ?? []).at(-1)!.clientId;
+    h1.busySessions.add('sd9-b');
+    const q1 = await h1.hub.sendPeerMessage({ senderSessionId: 'sd9-a', recipientSessionId: 'sd9-b', requestId: 'dr409-q1', assignmentId: idDual, body: 'Q1' });
+    const q2 = await h1.hub.sendPeerMessage({ senderSessionId: 'sd9-a', recipientSessionId: 'sd9-b', requestId: 'dr409-q2', assignmentId: idDual, body: 'Q2' });
+    if (!q1.ok || !q2.ok) throw new Error('expected q1/q2');
+    await h1.completeTurn('sd9-b', 'Free');
+    await settleUntil(() => {
+      const r1 = h1.rawDb.prepare(`SELECT delivery_status FROM orca_team_messages WHERE id = ?`).get(q1.message.id) as { delivery_status: string } | undefined;
+      const r2 = h1.rawDb.prepare(`SELECT delivery_status FROM orca_team_messages WHERE id = ?`).get(q2.message.id) as { delivery_status: string } | undefined;
+      return h1.busySessions.has('sd9-b') && r1?.delivery_status === 'accepted' && r2?.delivery_status === 'accepted';
+    }, 'Bob dequeued and accepted Q1+Q2');
+    await h1.completeTurn('sd9-b', 'BOTH_ANSWERS_ONCE');
+    expect(h1.coordinator.getQueueControlSnapshot('sd9-a').pendingQueue.some((i) => i.clientId.startsWith('orca-peer-noreply:'))).toBe(true);
+
+    await h1.completeTurn('sd9-a', 'Waiting for queued fallback');
+    expect(h1.team.getWorkerPendingLeadAssignments('sd9-a').find((a) => a.assignmentId === idDual)?.status).toBe('waiting_peer');
+    await settleUntil(() => (h1.deliveredTurns.get('sd9-a') ?? []).length >= 2, 'Fallback entered Alice turn');
+    const fbTurn = (h1.deliveredTurns.get('sd9-a') ?? []).at(-1)!;
+    expect(fbTurn.text).toContain('BOTH_ANSWERS_ONCE');
+    expect(fbTurn.clientId).toContain(q1.message.id);
+    expect(fbTurn.clientId).toContain(q2.message.id);
+    await h1.completeTurn('sd9-a', 'ALICE_DONE_DUAL');
+    expect(h1.autoBridgeCalls.filter((c) => c.message.includes('ALICE_DONE_DUAL'))).toHaveLength(1);
+    await h1.dispose(true);
+
+    const h2 = createDesktopPr4Harness({ dbPath });
+    disposers.push(() => h2.dispose(true));
+    const rec = await h2.hub.recoverPeerCollabOnStartup({ teamId: 'team-dr409' });
+    expect(rec.notifiedWaitKeys).toHaveLength(0);
+    expect(h2.deliveredTurns.get('sd9-a') ?? []).toHaveLength(0);
+    expect(h2.coordinator.getQueueControlSnapshot('sd9-a').pendingQueue).toHaveLength(0);
+
+    const revQ = await h2.hub.sendPeerMessage({
+      senderSessionId: 'sd9-b',
+      recipientSessionId: 'sd9-a',
+      requestId: 'dr409-rev',
+      body: 'Reverse question',
+    });
+    expect(revQ.ok).toBe(true);
+    await h2.completeTurn('sd9-a', 'Reverse reply');
+    expect(h2.deliveredTurns.get('lead-dr409') ?? []).toHaveLength(0);
+    await h2.completeTurn('sd9-b', 'Noted reverse');
+
+    h2.busySessions.add('sd9-c');
+    const mq1 = await h2.hub.sendPeerMessage({ senderSessionId: 'sd9-a', recipientSessionId: 'sd9-b', requestId: 'dr409-m1', body: 'A->B' });
+    const mq2 = await h2.hub.sendPeerMessage({ senderSessionId: 'sd9-b', recipientSessionId: 'sd9-a', requestId: 'dr409-m2', body: 'B->A' });
+    const mq3 = await h2.hub.sendPeerMessage({ senderSessionId: 'sd9-a', recipientSessionId: 'sd9-c', requestId: 'dr409-m3', body: 'A->C active' });
+    if (!mq1.ok || !mq2.ok || !mq3.ok) throw new Error('expected mq1/mq2/mq3');
+    await h2.completeTurn('sd9-a', 'Waiting on B and active C');
+    await h2.completeTurn('sd9-b', 'Waiting on A');
+    expect(h2.deliveredTurns.get('lead-dr409') ?? []).toHaveLength(0);
+    await h2.completeTurn('sd9-c', 'Carol free');
+    await settleUntil(() => h2.busySessions.has('sd9-c'), 'Carol dequeued mq3');
+    await h2.hub.sendPeerMessage({
+      senderSessionId: 'sd9-c',
+      recipientSessionId: 'sd9-a',
+      requestId: 'dr409-c-reply',
+      messageKind: 'reply',
+      expectsReply: false,
+      replyToMessageIds: [mq3.message.id],
+      body: 'Carol reply',
+    });
+    await h2.completeTurn('sd9-c', 'Done');
+    await h2.completeTurn('sd9-a', 'Still waiting on Bob');
+    expect((h2.deliveredTurns.get('lead-dr409') ?? []).filter((t) => t.clientId.startsWith('orca-peer-mutual:'))).toHaveLength(1);
+    await h2.hub.sendPeerMessage({
+      senderSessionId: 'sd9-b',
+      recipientSessionId: 'sd9-a',
+      requestId: 'dr409-m1-close',
+      messageKind: 'reply',
+      expectsReply: false,
+      replyToMessageIds: [mq1.message.id],
+      body: 'Close mq1',
+    });
+    await h2.hub.sendPeerMessage({
+      senderSessionId: 'sd9-a',
+      recipientSessionId: 'sd9-b',
+      requestId: 'dr409-m2-close',
+      messageKind: 'reply',
+      expectsReply: false,
+      replyToMessageIds: [mq2.message.id],
+      body: 'Close mq2',
+    });
+    while (h2.busySessions.has('sd9-a')) await h2.completeTurn('sd9-a', 'Closed mutual');
+    while (h2.busySessions.has('sd9-b')) await h2.completeTurn('sd9-b', 'Closed mutual');
+
+    h2.busySessions.add('sd9-b');
+    const pWait = await h2.hub.sendPeerMessage({
+      senderSessionId: 'sd9-a',
+      recipientSessionId: 'sd9-b',
+      requestId: 'dr409-paused-q',
+      body: 'Wait before user pause',
+    });
+    const pHeld = await h2.hub.sendPeerMessage({
+      senderSessionId: 'sd9-a',
+      recipientSessionId: 'sd9-b',
+      requestId: 'dr409-paused-held',
+      body: 'Held follow-up',
+    });
+    if (!pWait.ok || !pHeld.ok) throw new Error('expected pWait/pHeld');
+    h2.coordinator.hold('sd9-b', pHeld.message.id);
+    h2.coordinator.stop('sd9-b', { keepQueue: true, pauseQueue: true });
+    await h2.completeTurn('sd9-b', 'Paused turn end', { skipAutoDrain: true });
+    await awaitAgentInputQueueSnapshotPersistence('sd9-b');
+    await h2.dispose(true);
+
+    const h3 = createDesktopPr4Harness({ dbPath });
+    disposers.push(() => h3.dispose(true));
+    const recPaused = await h3.hub.recoverPeerCollabOnStartup({ teamId: 'team-dr409' });
+    expect(recPaused.notifiedWaitKeys).not.toContain(pWait.message.id);
+    const snapPaused = h3.coordinator.getQueueControlSnapshot('sd9-b');
+    expect(h3.coordinator.isQueuePaused('sd9-b')).toBe(true);
+    expect(snapPaused.pendingQueue.some((i) => i.clientId === pHeld.message.id && i.held === true)).toBe(true);
+    expect(h3.deliveredTurns.get('sd9-a') ?? []).toHaveLength(0);
+    h3.coordinator.releaseHold('sd9-b', pHeld.message.id);
+    h3.coordinator.resume('sd9-b');
+    await settleUntil(() => (h3.deliveredTurns.get('sd9-b') ?? []).length >= 1, 'Resumed Bob drained in order');
+    expect((h3.deliveredTurns.get('sd9-b') ?? [])[0]!.text).toContain('Wait before user pause');
+    await h3.completeTurn('sd9-b', 'Answered paused work');
+    while (h3.busySessions.has('sd9-b')) await h3.completeTurn('sd9-b', 'Drained rest');
+    while (h3.busySessions.has('sd9-a')) await h3.completeTurn('sd9-a', 'Noted paused fallback');
+
+    h3.busySessions.add('sd9-b');
+    const qp1 = await h3.hub.sendPeerMessage({ senderSessionId: 'sd9-a', recipientSessionId: 'sd9-b', requestId: 'dr409-part1', body: 'Part Q1' });
+    const qp2 = await h3.hub.sendPeerMessage({ senderSessionId: 'sd9-a', recipientSessionId: 'sd9-b', requestId: 'dr409-part2', body: 'Part Q2' });
+    if (!qp1.ok || !qp2.ok) throw new Error('expected qp1/qp2');
+    await h3.completeTurn('sd9-b', 'Busy before part');
+    await settleUntil(() => {
+      const r1 = h3.rawDb.prepare(`SELECT delivery_status FROM orca_team_messages WHERE id = ?`).get(qp1.message.id) as { delivery_status: string } | undefined;
+      const r2 = h3.rawDb.prepare(`SELECT delivery_status FROM orca_team_messages WHERE id = ?`).get(qp2.message.id) as { delivery_status: string } | undefined;
+      return h3.busySessions.has('sd9-b') && r1?.delivery_status === 'accepted' && r2?.delivery_status === 'accepted';
+    }, 'Bob accepted qp1+qp2');
+    const explicitPart1 = await h3.hub.sendPeerMessage({
+      senderSessionId: 'sd9-b',
+      recipientSessionId: 'sd9-a',
+      requestId: 'dr409-part1-ans',
+      messageKind: 'reply',
+      expectsReply: false,
+      replyToMessageIds: [qp1.message.id],
+      body: 'Explicit answer to Part Q1',
+    });
+    expect(explicitPart1.ok).toBe(true);
+    await h3.completeTurn('sd9-b', 'PARTIAL_FALLBACK_FOR_Q2_ONLY');
+    if (h3.busySessions.has('sd9-a')) {
+      await h3.completeTurn('sd9-a', 'Noted explicitPart1');
+    }
+    await settleUntil(
+      () => (h3.deliveredTurns.get('sd9-a') ?? []).some((t) => t.clientId.startsWith('orca-peer-noreply:') && t.clientId.includes(qp2.message.id)),
+      'Alice drained fallback for unanswered qp2 only',
+    );
+    const aliceAfterPart = h3.deliveredTurns.get('sd9-a') ?? [];
+    const partNotice = aliceAfterPart.find((t) => t.clientId.startsWith('orca-peer-noreply:') && t.clientId.includes(qp2.message.id));
+    expect(partNotice?.clientId).toContain(qp2.message.id);
+    expect(partNotice?.clientId).not.toContain(qp1.message.id);
+    expect(partNotice?.text).toContain('includes_final_text: false');
+    expect(partNotice?.text).not.toContain('PARTIAL_FALLBACK_FOR_Q2_ONLY');
+    while (h3.busySessions.has('sd9-a')) await h3.completeTurn('sd9-a', 'Noted partial');
+    const lateFollowUp = await h3.hub.sendPeerMessage({
+      senderSessionId: 'sd9-b',
+      recipientSessionId: 'sd9-a',
+      requestId: 'dr409-part2-late',
+      messageKind: 'reply',
+      expectsReply: false,
+      replyToMessageIds: [qp2.message.id],
+      body: 'Late follow-up answer for Part Q2',
+    });
+    expect(lateFollowUp.ok).toBe(true);
+    expect((h3.deliveredTurns.get('sd9-a') ?? []).some((t) => t.text.includes('Late follow-up answer for Part Q2'))).toBe(true);
+  });
+
+  it('Desktop queued notice toolsDisabled, 4.11 same-process unlock vs Lead-report unknown lock, 1000-history read cost, and 201 void pagination with partial failure', async () => {
+    let throwUnc = true;
+    let failVoidTarget: string | null = null;
+    const h = createDesktopPr4Harness({
+      onSteerToAgent: async () => {
+        if (throwUnc) throw new Error('SIMULATED_UNKNOWN_STEER');
+      },
+      onDispatchHostNotice: async ({ clientId }) => {
+        if (failVoidTarget && clientId === failVoidTarget) {
+          throw new Error('SIMULATED_SINGLE_VOID_NOTICE_FAILURE');
+        }
+      },
+    });
+    disposers.push(() => h.dispose());
+    seedTeam(h.rawDb, 'team-dr411', 'lead-dr411', [
+      { workerId: 'wd11-a', sessionId: 'sd11-a', label: 'Alice' },
+      { workerId: 'wd11-b', sessionId: 'sd11-b', label: 'Bob' },
+    ]);
+    await h.hub.setTeamLinks({
+      teamId: 'team-dr411',
+      actor: 'lead',
+      changes: [{ memberASessionId: 'sd11-a', memberBSessionId: 'sd11-b', action: 'connect' }],
+    });
+
+    await h.team.sendToWorker({ callerLeadSessionId: 'lead-dr411', targetSessionId: 'sd11-a', message: 'Task 411' });
+    const idA = (h.deliveredTurns.get('sd11-a') ?? []).at(-1)!.clientId;
+    h.busySessions.add('sd11-b');
+    const unc = await h.hub.sendPeerMessage({
+      senderSessionId: 'sd11-a',
+      recipientSessionId: 'sd11-b',
+      requestId: 'dr411-unc',
+      assignmentId: idA,
+      delivery: 'steer',
+      body: 'Uncertain steer',
+    });
+    expect(unc.ok).toBe(false);
+    if (unc.ok || !unc.record) throw new Error('expected uncertain record');
+    const uncId = unc.record.id;
+    await h.completeTurn('sd11-a', 'Waiting on uncertain');
+    expect(h.team.getWorkerPendingLeadAssignments('sd11-a').find((a) => a.assignmentId === idA)?.status).toBe('delivery_unknown');
+
+    throwUnc = false;
+    const uncItem = h.coordinator.getQueueControlSnapshot('sd11-b').pendingQueue.find((i) => i.clientId === uncId)!;
+    const meta = uncItem.orcaPeerDelivery!;
+    const mismatched = await h.coordinator.reconcileUncertainPeerSteer('sd11-b', {
+      clientId: uncId,
+      outcome: 'confirmed',
+      messageUuid: 'wrong-uuid',
+      sessionInstanceId: meta.steerSessionInstanceId,
+      turnGeneration: meta.steerTurnGeneration,
+    });
+    expect(mismatched.applied).toBe(false);
+    expect(h.team.getWorkerPendingLeadAssignments('sd11-a').find((a) => a.assignmentId === idA)?.status).toBe('delivery_unknown');
+
+    const matched = await h.coordinator.reconcileUncertainPeerSteer('sd11-b', {
+      clientId: uncId,
+      outcome: 'confirmed',
+      ...(meta.steerMessageUuid ? { messageUuid: meta.steerMessageUuid } : {}),
+      ...(meta.steerSessionInstanceId ? { sessionInstanceId: meta.steerSessionInstanceId } : {}),
+      ...(meta.steerTurnGeneration !== undefined ? { turnGeneration: meta.steerTurnGeneration } : {}),
+    });
+    expect(matched.applied).toBe(true);
+    await h.hub.sendPeerMessage({
+      senderSessionId: 'sd11-b',
+      recipientSessionId: 'sd11-a',
+      requestId: 'dr411-reply',
+      messageKind: 'reply',
+      expectsReply: false,
+      replyToMessageIds: [uncId],
+      body: 'Bob data 42',
+    });
+    await h.completeTurn('sd11-a', 'FINAL_411_DESKTOP_42');
+    expect(h.autoBridgeCalls.filter((c) => c.message.includes('FINAL_411_DESKTOP_42'))).toHaveLength(1);
+    expect(h.team.getWorkerPendingLeadAssignments('sd11-a').find((a) => a.assignmentId === idA)?.status).toBe('settled');
+
+    h.busySessions.add('sd11-a');
+    const qVoid = await h.hub.sendPeerMessage({
+      senderSessionId: 'sd11-a',
+      recipientSessionId: 'sd11-b',
+      requestId: 'dr411-q-void',
+      body: 'Void while Alice busy',
+    });
+    if (!qVoid.ok) throw new Error('expected qVoid');
+    await h.hub.setTeamLinks({
+      teamId: 'team-dr411',
+      actor: 'lead',
+      changes: [{ memberASessionId: 'sd11-a', memberBSessionId: 'sd11-b', action: 'disconnect' }],
+    });
+    const queuedVoid = h.coordinator.getQueueControlSnapshot('sd11-a').pendingQueue.find(
+      (i) => i.clientId === `orca-peer-void:${qVoid.message.id}`,
+    );
+    expect(queuedVoid).toBeDefined();
+    expect(queuedVoid?.toolsDisabled).toBeUndefined();
+    expect(queuedVoid?.origin?.kind === 'orca' && queuedVoid.origin.followUpEvent).toBe(true);
+    await h.completeTurn('sd11-a', 'Drain void notice');
+    await settleUntil(
+      () => h.sendOptionsLog.some((e) => e.clientId === `orca-peer-void:${qVoid.message.id}`),
+      'Alice dequeued void notice',
+    );
+    const voidSendOpt = h.sendOptionsLog.find((e) => e.clientId === `orca-peer-void:${qVoid.message.id}`);
+    expect(voidSendOpt?.toolsDisabled).toBeUndefined();
+    await h.completeTurn('sd11-a', 'Done void notice');
+
+    h.busySessions.add('sd11-a');
+    const extRes = await h.dispatcher.dispatchOrEnqueueOrcaInterAgentMessage({
+      targetSessionId: 'sd11-a',
+      rawContent: 'External event payload',
+      initialTaskClientId: 'hook-ext-event-1',
+      source: 'worker',
+      senderLabel: 'ExternalHook',
+      followUpEvent: { agentText: 'External event agent text' },
+      meta: { source: 'test/ext-followup', context: 'ext-followup' },
+    });
+    expect(extRes.ok).toBe(true);
+    const queuedExt = h.coordinator.getQueueControlSnapshot('sd11-a').pendingQueue.find(
+      (i) => i.clientId === 'hook-ext-event-1',
+    );
+    expect(queuedExt?.toolsDisabled).toBe(true);
+    await h.completeTurn('sd11-a', 'Done ext');
+
+    h.busySessions.add('lead-dr411');
+    const leadNoticeRes = await h.dispatcher.dispatchOrEnqueueOrcaInterAgentMessage({
+      targetSessionId: 'lead-dr411',
+      rawContent: 'Busy lead review notice',
+      initialTaskClientId: 'orca-peer-review:busy-lead-test',
+      source: 'worker',
+      senderLabel: 'Orca Host',
+      followUpEvent: { agentText: '[Orca Host Notice] Busy lead review notice', preserveTools: true },
+      meta: { source: 'test/lead-queued-notice', context: 'lead-queued-notice' },
+    });
+    expect(leadNoticeRes.ok).toBe(true);
+    const queuedLeadNotice = h.coordinator.getQueueControlSnapshot('lead-dr411').pendingQueue.find(
+      (i) => i.clientId === 'orca-peer-review:busy-lead-test',
+    );
+    expect(queuedLeadNotice?.toolsDisabled).toBeUndefined();
+    expect(queuedLeadNotice?.origin?.kind === 'orca' && queuedLeadNotice.origin.followUpEvent).toBe(true);
+    h.finishLeadTurn('lead-dr411');
+    await settleUntil(
+      () => h.sendOptionsLog.some((e) => e.clientId === 'orca-peer-review:busy-lead-test'),
+      'Lead dequeued review notice',
+    );
+    expect(h.sendOptionsLog.find((e) => e.clientId === 'orca-peer-review:busy-lead-test')?.toolsDisabled).toBeUndefined();
+    h.finishLeadTurn('lead-dr411');
+
+    const now = Date.now();
+    const bigBody = 'D'.repeat(2048);
+    const insertStmt = h.rawDb.prepare(
+      `INSERT INTO orca_team_messages
+        (id, team_id, sender_session_id, recipient_session_id, request_id, channel_kind, link_epoch,
+         message_kind, expects_reply, references_json, assignment_id, body, delivery_mode,
+         delivery_status, merged_into_message_id, error_code, error_message, void_notified_at,
+         revision, created_at, updated_at)
+       VALUES (?, 'team-dr411', ?, ?, ?, 'peer', 1, ?, ?, ?, NULL, ?, 'queue', 'accepted', NULL, NULL, NULL, NULL, 1, ?, ?)`,
+    );
+    const seedHistory = h.rawDb.transaction(() => {
+      for (let i = 0; i < 1000; i += 1) {
+        const qId = `dhist_q_${i}`;
+        const rId = `dhist_r_${i}`;
+        insertStmt.run(qId, 'sd11-a', 'sd11-b', `dr-hq-${i}`, 'request', 1, null, bigBody, now - 10_000 + i, now - 10_000 + i);
+        insertStmt.run(rId, 'sd11-b', 'sd11-a', `dr-hr-${i}`, 'reply', 0, JSON.stringify({ replyToMessageIds: [qId] }), bigBody, now - 5_000 + i, now - 5_000 + i);
+      }
+    });
+    seedHistory();
+    h.graphReadStats.length = 0;
+    await h.hub.evaluateWorkerTurnPeerState({
+      sessionId: 'sd11-a',
+      deliveredTurn: null,
+      finalText: 'Done',
+      status: 'done',
+    });
+    const waitStat = h.graphReadStats.find((s) => s.mode === 'wait');
+    expect(waitStat).toBeDefined();
+    expect(waitStat!.rows).toBeLessThanOrEqual(5);
+    expect(waitStat!.bodyBytes).toBe(0);
+
+    h.graphReadStats.length = 0;
+    await h.hub.listPendingReportReviews({ teamId: 'team-dr411' });
+    const reviewStat = h.graphReadStats.find((s) => s.mode === 'review');
+    expect(reviewStat).toBeDefined();
+    expect(reviewStat!.rows).toBe(0);
+
+    const insertVoidStmt = h.rawDb.prepare(
+      `INSERT INTO orca_team_messages
+        (id, team_id, sender_session_id, recipient_session_id, request_id, channel_kind, link_epoch,
+         message_kind, expects_reply, references_json, assignment_id, body, delivery_mode,
+         delivery_status, merged_into_message_id, error_code, error_message, void_notified_at,
+         revision, created_at, updated_at)
+       VALUES (?, 'team-dr411', 'sd11-a', 'sd11-b', ?, 'peer', 1, 'request', 1, NULL, NULL, 'void item', 'queue', 'voided_disconnected', NULL, 'LINK_DISCONNECTED', 'Disconnected', NULL, 1, ?, ?)`,
+    );
+    const seedVoids = h.rawDb.transaction(() => {
+      for (let i = 0; i < 201; i += 1) {
+        insertVoidStmt.run(`dvoid_pg_${String(i).padStart(3, '0')}`, `dvreq_${i}`, now + i, now + i);
+      }
+    });
+    seedVoids();
+    failVoidTarget = 'orca-peer-void:dvoid_pg_005';
+    const flushed = await h.hub.flushPendingVoidNotices({ teamId: 'team-dr411' });
+    expect(flushed.notifiedMessageIds).toHaveLength(200);
+    expect(flushed.notifiedMessageIds).not.toContain('dvoid_pg_005');
+    const unnotifiedRows = h.rawDb
+      .prepare(`SELECT id FROM orca_team_messages WHERE team_id = 'team-dr411' AND delivery_status = 'voided_disconnected' AND void_notified_at IS NULL`)
+      .all() as Array<{ id: string }>;
+    expect(unnotifiedRows.map((r) => r.id)).toEqual(['dvoid_pg_005']);
+
+    const hLeadUnc = createDesktopPr4Harness({
+      sendAutoBridgeOverride: async () => ({ accepted: false, deliveryUnknown: true }),
+    });
+    disposers.push(() => hLeadUnc.dispose());
+    seedTeam(hLeadUnc.rawDb, 'team-dr411-lu', 'lead-dr411-lu', [
+      { workerId: 'wd11-lu', sessionId: 'sd11-lu', label: 'LeadUnc' },
+    ]);
+    await hLeadUnc.team.sendToWorker({ callerLeadSessionId: 'lead-dr411-lu', targetSessionId: 'sd11-lu', message: 'Task LU' });
+    const idLU = (hLeadUnc.deliveredTurns.get('sd11-lu') ?? []).at(-1)!.clientId;
+    await hLeadUnc.completeTurn('sd11-lu', 'FIRST_UNKNOWN');
+    expect(hLeadUnc.team.getWorkerPendingLeadAssignments('sd11-lu').find((a) => a.assignmentId === idLU)?.status).toBe('delivery_unknown');
+    await hLeadUnc.completeTurn('sd11-lu', 'SECOND_MUST_NOT_RESEND');
+    expect(hLeadUnc.team.getWorkerPendingLeadAssignments('sd11-lu').find((a) => a.assignmentId === idLU)?.status).toBe('delivery_unknown');
   });
 });

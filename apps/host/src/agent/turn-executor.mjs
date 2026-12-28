@@ -821,8 +821,12 @@ export function createTurnExecutor(deps) {
         noteBackgroundActivity(session, event);
         noteUsageTurnState(session, event);
         if (deps.productTurn && event.type === 'status' && event.data && isForegroundRunningStatus(event.data, event)) {
-          if (!listActivityInTurn.has(sessionId) || event.sessionTurnGeneration !== undefined) {
+          const isNewForegroundTurn = !listActivityInTurn.has(sessionId);
+          if (isNewForegroundTurn || event.sessionTurnGeneration !== undefined) {
             deps.productTurn.listActivity.start(sessionId, activityIdentity(session, event));
+          }
+          if (isNewForegroundTurn) {
+            deps.productTurn.noteWorkerTurnStarted?.(sessionId);
           }
           listActivityInTurn.add(sessionId);
         }
