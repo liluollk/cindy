@@ -504,6 +504,13 @@ describe('latexToUnicodeApproximation', () => {
     expect(latexToUnicodeApproximation('\\left( x \\right)')).toBe('( x )');
   });
 
+  it('样式切换与 limits 修饰被丢弃, 箭头和并集命令不被截断', () => {
+    expect(latexToUnicodeApproximation('\\displaystyle\\lim_{x\\to+\\infty}x^{1/\\sqrt{x}}=1')).toBe('lim_(x→+∞)x^(1/√x)=1');
+    expect(latexToUnicodeApproximation('\\lim\\limits_{x\\to 0}\\frac{\\sin x}{x}=1')).toBe('lim_(x→ 0)(sin x)/x=1');
+    expect(latexToUnicodeApproximation('\\textstyle x + \\scriptstyle y + \\scriptscriptstyle z')).toBe('x + y + z');
+    expect(latexToUnicodeApproximation('\\leftarrow + \\rightarrow + \\bigcup + \\bigcap')).toBe('← + → + ⋃ + ⋂');
+  });
+
   it('积分/求和等大型运算符', () => {
     expect(latexToUnicodeApproximation('\\int_0^1 x dx')).toBe('∫₀¹ x dx');
     expect(latexToUnicodeApproximation('\\sum_{i=1}^n i')).toBe('∑ᵢ₌₁ⁿ i');
@@ -608,6 +615,16 @@ describe('tokenizeInlineMath', () => {
     const plain = (latex: string) => tokenizeInlineMath(latex).map((s) => s.text).join('');
     expect(plain('x^{a_b}')).toBe('x^(a_b)');
     expect(plain('2^{n_1+n_2}')).toBe('2^(n₁+n₂)');
+  });
+
+  it('ignores style switches and limits modifiers and keeps arrow command names intact', () => {
+    const plain = (latex: string) => tokenizeInlineMath(latex).map((s) => s.text).join('');
+    expect(plain('\\displaystyle\\lim_{x\\to+\\infty}x^{1/\\sqrt{x}}=1')).toBe('limx→+∞x^(1/√x)=1');
+    expect(plain('\\displaystyle\\int_0^1 x^2\\,dx=\\frac{1}{3}')).toBe('∫0¹ x² dx=1/3');
+    expect(plain('\\lim\\limits_{x\\to 0}\\frac{\\sin x}{x}=1')).toBe('limx→ 0(sin x)/x=1');
+    expect(plain('\\lim\\nolimits_{x\\to 0}\\frac{\\sin x}{x}=1')).toBe('limx→ 0(sin x)/x=1');
+    expect(plain('\\textstyle x + \\scriptstyle y + \\scriptscriptstyle z')).toBe('x + y + z');
+    expect(plain('\\leftarrow + \\rightarrow + \\bigcup + \\bigcap')).toBe('← + → + ⋃ + ⋂');
   });
 });
 

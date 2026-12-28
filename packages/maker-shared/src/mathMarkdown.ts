@@ -621,7 +621,7 @@ const LATEX_SYMBOL_MAP: Record<string, string> = {
   approx: '≈', equiv: '≡', sim: '∼', simeq: '≃', propto: '∝',
   ll: '≪', gg: '≫',
   in: '∈', notin: '∉', subset: '⊂', supset: '⊃', subseteq: '⊆', supseteq: '⊇',
-  cup: '∪', cap: '∩', emptyset: '∅', varnothing: '∅', setminus: '∖',
+  cup: '∪', cap: '∩', bigcup: '⋃', bigcap: '⋂', emptyset: '∅', varnothing: '∅', setminus: '∖',
   forall: '∀', exists: '∃', neg: '¬', land: '∧', lor: '∨',
   cong: '≅', perp: '⊥', parallel: '∥', angle: '∠',
   rightarrow: '→', to: '→', leftarrow: '←', leftrightarrow: '↔',
@@ -811,7 +811,8 @@ const INLINE_SUPERSCRIPT_MAP: Record<string, string> = {
 };
 
 const LOWERCASE_GREEK_RE = /^[\u03b1-\u03c9\u03d1\u03d5\u03f1\u03f5]+$/;
-const LATEX_IGNORE_MODIFIERS = new Set(['left', 'right', 'big', 'Big', 'bigg', 'Bigg', 'bigl', 'bigr', 'Bigl', 'Bigr', 'biggl', 'biggr', 'Biggl', 'Biggr']);
+const LATEX_IGNORE_MODIFIERS = new Set(['left', 'right', 'big', 'Big', 'bigg', 'Bigg', 'bigl', 'bigr', 'Bigl', 'Bigr', 'biggl', 'biggr', 'Biggl', 'Biggr', 'displaystyle', 'textstyle', 'scriptstyle', 'scriptscriptstyle', 'limits', 'nolimits']);
+const LATEX_SCRIPT_MODIFIERS = new Set(['limits', 'nolimits']);
 const LATEX_UPRIGHT_WRAPPERS = new Set(['text', 'mathrm', 'mathbf', 'mathsf', 'mathtt', 'operatorname', 'textbf']);
 const LATEX_SPACE_COMMANDS = new Set([',', ';', ':', ' ', 'quad', 'qquad']);
 
@@ -1078,7 +1079,13 @@ function tokenizeInlineMathRange(source: string, upright: boolean, depth: number
       if (LATEX_FUNCTION_NAMES.has(name)) {
         pushCoalesced(out, { kind: 'text', text: name });
         const after = source[end] ?? '';
-        if (after === '\\' || /[a-zA-Z0-9]/.test(after)) {
+        let nextCommand = '';
+        if (after === '\\') {
+          let nextEnd = end + 1;
+          while (nextEnd < source.length && /[a-zA-Z]/.test(source[nextEnd])) nextEnd += 1;
+          nextCommand = source.slice(end + 1, nextEnd);
+        }
+        if (after === '\\' && !LATEX_SCRIPT_MODIFIERS.has(nextCommand) || /[a-zA-Z0-9]/.test(after)) {
           pushCoalesced(out, { kind: 'text', text: ' ' });
         }
         i = end;
@@ -1185,7 +1192,7 @@ export function tokenizeInlineMath(latex: string): InlineMathSegment[] {
 function flattenLatex(latex: string): string {
   let s = latex;
 
-  s = s.replace(/\\(?:left|right|[bB]igg?[lr]?)\s*/g, '');
+  s = s.replace(/\\(?:displaystyle|textstyle|scriptstyle|scriptscriptstyle|limits|nolimits|left|right|[bB]igg?[lr]?)(?![a-zA-Z])\s*/g, '');
 
   s = s.replace(/\\!/g, '').replace(/\\(?:[,;: ]|quad\b|qquad\b)/g, ' ');
 
