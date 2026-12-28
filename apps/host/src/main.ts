@@ -2576,7 +2576,11 @@ async function ensureRuntime(ownerId: string): Promise<void> {
         log: (message, fields) => hostLog.info(message, fields),
       });
       startupQueuedResumeRunner = runner;
-      void runner.run().catch((error: unknown) => {
+      void runner.run().then(async () => {
+        if (isCurrent() && orca?.peerCollabHub.isEnabled()) {
+          await orca.peerCollabHub.recoverPeerCollabOnStartup();
+        }
+      }).catch((error: unknown) => {
         hostLog.warn('startup queued input auto-resume failed', {
           error: error instanceof Error ? error.message : String(error),
         });

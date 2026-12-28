@@ -2655,6 +2655,9 @@ export async function resumeStartupQueuedSessionsForCurrentOwner(): Promise<void
   activeStartupQueuedInputResumeRunner = runner;
   try {
     await runner.run();
+    if (isCurrent() && orcaPeerCollabHubForEvents?.isEnabled()) {
+      await orcaPeerCollabHubForEvents.recoverPeerCollabOnStartup();
+    }
   } catch (error) {
     log.warn('startup queued input auto-resume failed', { error: String(error) });
   }
@@ -21917,6 +21920,7 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
       inputCoordinator.getActiveInputClientId(sessionId, vendorGeneration),
     getActiveTurnDeliveredInputs: (sessionId, opts) =>
       inputCoordinator.getActiveTurnDeliveredInputs(sessionId, opts),
+    getPeerCollabHub: () => orcaPeerCollabHubForEvents,
     ...orcaQueueHostDeps,
     steerStoredQueuedMessage: steerStoredControlMessage,
     moveQueuedMessage: moveStoredControlMessage,
@@ -21935,6 +21939,9 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
           context: `worker_auto_bridge/${leadSessionId}/${workerId}`,
         },
       });
+      if (!result.ok && result.dispatchOutcome.kind === 'host-send' && result.dispatchOutcome.code === 'DELIVERY_UNKNOWN') {
+        return { accepted: false, deliveryUnknown: true as const };
+      }
       return { accepted: result.ok, ...(!result.ok && result.reportRejected ? { reportRejected: true as const } : {}) };
     },
     log,
@@ -21975,6 +21982,23 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
           context: `peer_message/${params.senderSessionId}/${params.targetSessionId}`,
         },
       }),
+    dispatchHostNotice: (params) =>
+      dispatchOrEnqueueOrcaInterAgentMessage({
+        targetSessionId: params.targetSessionId,
+        rawContent: params.rawContent,
+        initialTaskClientId: params.clientId,
+        source: params.targetRole === 'lead' ? 'worker' : 'lead',
+        senderLabel: params.senderLabel,
+        ...(params.senderSessionId ? { senderSessionId: params.senderSessionId } : {}),
+        followUpEvent: { agentText: params.agentText },
+        meta: {
+          source: 'maker-ipc/orca-peer-collab-notice',
+          context: params.context,
+        },
+      }),
+    isSessionWorking: (sessionId) =>
+      sessionTurnActivityTracker.isSessionInTurn(sessionId) || Boolean(inputCoordinator.getProjection(sessionId).turnInProgress),
+    resumeWorkerQueueForRecovery: (sessionId) => inputCoordinator.resumeRestoredQueueForStartup(sessionId),
     awaitQueuePersistence: awaitAgentInputQueueSnapshotPersistence,
   });
   orcaPeerCollabHubForEvents = orcaPeerCollabHub;

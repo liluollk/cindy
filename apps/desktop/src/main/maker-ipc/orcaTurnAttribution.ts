@@ -105,6 +105,9 @@ export function classifyDeliveredTurnInputSource(
   if (isOrcaPeerDeliveryItem(item)) return 'orca-peer';
   if (item.orcaReportDelivery) return 'orca-worker-report';
   if (item.origin?.kind === 'orca') {
+    if (item.origin.followUpEvent === true) {
+      return 'other';
+    }
     if (item.origin.autoBridge || isPersistedWorkerOrcaRecord(item.persistedContent)) {
       return 'orca-worker-report';
     }

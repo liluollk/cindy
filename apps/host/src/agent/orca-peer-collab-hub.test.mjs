@@ -1766,6 +1766,10 @@ test('3.07-N & 3.03-N review #5: real createHostOrca + createInputQueue delivers
       (deliveredBySession.get('sr-b') ?? []).some((txt) => txt.includes('REAL_HOST_BEFORE_DISCONNECT')),
       false,
     );
+    const liveABeforeLead = maker.getSession('sr-a');
+    if (liveABeforeLead?.isTurnRunning?.()) {
+      liveABeforeLead.emit({ type: 'done', source: 'claude-code' });
+    }
 
     const leadDispatch = await orca.team.sendToWorker({
       callerLeadSessionId: 'lead-real',
@@ -2356,9 +2360,23 @@ test('3.04-N & 3.09-N review #3c: real Host assertQueuedExecution rejection, fir
         t.includes(`REAL_GUARD_TARGET_${mode.toUpperCase()}`),
       ).length;
       const row = readRow();
+      if (mode !== 'control') {
+        await settleUntil(
+          () =>
+            (env.deliveredBySession.get('s3-a') ?? []).some((t) => t.includes(id))
+            && env.opened.db
+              .prepare(`SELECT COUNT(*) AS n FROM orca_team_messages WHERE id = ? AND delivery_status = 'voided_disconnected' AND void_notified_at IS NOT NULL`)
+              .get(id).n === 1,
+          `requester s3-a received void notice and void_notified_at stamped for ${id}`,
+        );
+      }
       const pendingVoidCount = env.opened.db
         .prepare(`SELECT COUNT(*) AS n FROM orca_team_messages WHERE id = ? AND delivery_status = 'voided_disconnected' AND void_notified_at IS NULL`)
         .get(id).n;
+      const notifiedVoidCount = env.opened.db
+        .prepare(`SELECT COUNT(*) AS n FROM orca_team_messages WHERE id = ? AND delivery_status = 'voided_disconnected' AND void_notified_at IS NOT NULL`)
+        .get(id).n;
+      const requesterVoidNotices = (env.deliveredBySession.get('s3-a') ?? []).filter((t) => t.includes(id));
       const retried = await env.orca.peerCollabHub.sendPeerMessage({
         senderSessionId: 's3-a',
         recipientSessionId: 's3-b',
@@ -2369,6 +2387,8 @@ test('3.04-N & 3.09-N review #3c: real Host assertQueuedExecution rejection, fir
         assert.equal(receivedTarget, 1);
         assert.equal(row.status, 'accepted');
         assert.equal(pendingVoidCount, 0);
+        assert.equal(notifiedVoidCount, 0);
+        assert.equal(requesterVoidNotices.length, 0);
         assert.equal(retried.ok, true);
       } else {
         assert.equal(rejectedCode, 'PERMISSION_DENIED');
@@ -2377,7 +2397,9 @@ test('3.04-N & 3.09-N review #3c: real Host assertQueuedExecution rejection, fir
         assert.equal(c.getInFlightPeerDeliveryClientIds('s3-b').includes(id), false);
         assert.equal(row.status, 'voided_disconnected');
         assert.equal(row.code, 'LINK_DISCONNECTED');
-        assert.equal(pendingVoidCount, 1);
+        assert.equal(pendingVoidCount, 0);
+        assert.equal(notifiedVoidCount, 1);
+        assert.equal(requesterVoidNotices.length, 1);
         assert.equal(retried.ok, false);
         assert.equal(retried.deduplicated, true);
         assert.equal(retried.errorCode, 'LINK_DISCONNECTED');

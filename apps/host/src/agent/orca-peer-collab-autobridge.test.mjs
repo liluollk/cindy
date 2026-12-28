@@ -1,0 +1,1607 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { after, test } from 'node:test';
+import { createFakeMaker } from '../test-support/input-queue-maker.mjs';
+import { createInputQueue } from './input-queue.mjs';
+import { createHostOrca } from './orca.ts';
+import { createHostMessageStore } from '../message-store.ts';
+import { createMaintenanceDrain } from '../maintenance-drain.ts';
+import { idleMaintenanceSources } from '../test-support/maintenance-activity.ts';
+import { hostRuntimeLayout } from '../runtime-layout.mjs';
+import { configureHostOwner } from './claude-auth.mjs';
+import { configureAppDataDir } from '../../../desktop/src/main/userDataPath.ts';
+import { openOwnerDatabase } from '../../../desktop/src/main/localDb/startupCore.ts';
+import { createDbClientForHandle } from '../../../desktop/src/main/localDb/client/createDbClientForHandle.ts';
+import { getCurrentDbClientSnapshot, setCurrentDbClient } from '../../../desktop/src/main/localDb/client/current.ts';
+import { getActiveAppSession } from '../../../desktop/src/main/appSessionState.ts';
+import { bindOrcaTeamStoreOutput } from '../../../desktop/src/main/localDb/orcaTeamStore.ts';
+import {
+  awaitAgentInputQueueSnapshotPersistence,
+  getPersistedInputClientIds,
+  loadAgentInputQueueSnapshotState,
+  readPersistedInputReceiptStates,
+  saveAgentInputQueueSnapshot,
+} from '../../../desktop/src/main/localDb/agentInputQueueSnapshots.ts';
+import {
+  clearOrcaManualInterruptTestingState,
+  markManualInterrupt,
+} from '../../../desktop/src/main/maker-ipc/orcaManualInterrupt.ts';
+
+async function settleUntil(check, label, timeoutMs = 5_000) {
+  const deadline = performance.now() + timeoutMs;
+  while (!check()) {
+    if (performance.now() > deadline) {
+      throw new Error(`condition not reached: ${typeof label === 'function' ? label() : label}`);
+    }
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+}
+
+async function withPeerCollabFlag(enabled, fn) {
+  const prev = process.env.CINDY_ORCA_PEER_COLLAB;
+  process.env.CINDY_ORCA_PEER_COLLAB = enabled ? '1' : '0';
+  try {
+    return await fn();
+  } finally {
+    if (prev === undefined) delete process.env.CINDY_ORCA_PEER_COLLAB;
+    else process.env.CINDY_ORCA_PEER_COLLAB = prev;
+  }
+}
+
+const cleanupPaths = [];
+const cleanupEnvs = [];
+
+after(async () => {
+  clearOrcaManualInterruptTestingState();
+  for (const env of cleanupEnvs.splice(0)) {
+    await env.closeWithoutDelete().catch(() => {});
+  }
+  for (const dir of cleanupPaths.splice(0)) {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function seedSession(rawDb, id, orcaRole = null, status = 'active') {
+  const now = Date.now();
+  rawDb
+    .prepare(
+      `INSERT OR IGNORE INTO sessions
+        (id, title, working_dir, model, effort, permission_mode, status, agent_kind, source, workspace_kind, orca_role, created_at, updated_at)
+       VALUES (?, ?, '/tmp/orca-pr4-host', 'claude-sonnet-4-6', 'medium', 'default', ?, 'cc', 'desktop', 'project', ?, ?, ?)`,
+    )
+    .run(id, id, status, orcaRole, now, now);
+}
+
+function seedTeam(rawDb, teamId, leadSessionId, workers) {
+  const now = Date.now();
+  seedSession(rawDb, leadSessionId, 'lead');
+  rawDb
+    .prepare(`INSERT OR IGNORE INTO orca_teams (id, lead_session_id, status, created_at, updated_at) VALUES (?, ?, 'active', ?, ?)`)
+    .run(teamId, leadSessionId, now, now);
+  for (const w of workers) {
+    seedSession(rawDb, w.sessionId, 'worker', w.status === 'archived' ? 'archived' : 'active');
+    rawDb
+      .prepare(
+        `INSERT OR IGNORE INTO orca_workers
+          (id, team_id, session_id, status, label, role, execution_device_id, remote_session_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)`,
+      )
+      .run(w.workerId, teamId, w.sessionId, w.status ?? 'idle', w.label, w.role ?? w.label, now, now);
+  }
+}
+
+async function openRealHostOrcaEnv(opts = {}) {
+  const profileDir = opts.profileDir ?? mkdtempSync(path.join(os.tmpdir(), 'cindy-host-orca-pr4-'));
+  if (!opts.profileDir) cleanupPaths.push(profileDir);
+  const ownerId = opts.ownerId ?? `orca-pr4-${randomUUID().slice(0, 8)}`;
+  configureAppDataDir(path.join(profileDir, 'app-data'));
+  configureHostOwner({ userDataDir: profileDir, ownerId });
+
+  const sharedProfile = process.env.XDT_OFFICIAL_SHARED_PROFILE;
+  delete process.env.XDT_OFFICIAL_SHARED_PROFILE;
+  let opened;
+  try {
+    const layout = hostRuntimeLayout();
+    opened = await openOwnerDatabase({
+      userDataDir: profileDir,
+      ownerId,
+      isPackaged: false,
+      drizzleDir: layout.drizzleDir,
+      sqliteVecExtPath: process.env.CINDY_HOST_SQLITE_VEC_PATH?.trim() || layout.sqliteVecPath,
+    });
+  } finally {
+    if (sharedProfile !== undefined) process.env.XDT_OFFICIAL_SHARED_PROFILE = sharedProfile;
+  }
+
+  const txLog = [];
+  const baseDbClient = createDbClientForHandle({
+    db: opened.db,
+    drizzle: opened.drizzle,
+    dispose: async () => opened.db.close(),
+  });
+  const dbClient = {
+    ...baseDbClient,
+    tx: async (opName, txArgs) => {
+      if (opName === 'orcaPeerCollab.tx') {
+        txLog.push(txArgs);
+        if (opts.onWrapTx) await opts.onWrapTx(txArgs);
+      }
+      return baseDbClient.tx(opName, txArgs);
+    },
+  };
+  setCurrentDbClient(dbClient, ownerId);
+
+  const maker = createFakeMaker();
+  const hubEvents = { publish: () => {} };
+  const persist = createHostMessageStore({ getOwner: getCurrentDbClientSnapshot, publish: hubEvents.publish });
+  const maintenance = createMaintenanceDrain(idleMaintenanceSources(), () => {});
+  const pendingSwitches = new Map();
+  const provider = {
+    id: 'prov-pr4',
+    name: 'Fixture',
+    engine: 'claude-code',
+    configured: true,
+    models: [{ id: 'claude-sonnet-4-6', name: 'Sonnet' }],
+  };
+
+  const readSession = async (id) => {
+    const row = opened.db.prepare(`SELECT * FROM sessions WHERE id = ?`).get(id);
+    if (!row) return null;
+    return {
+      id: row.id,
+      title: row.title,
+      status: row.status,
+      agentKind: 'claude-code',
+      model: row.model ?? 'claude-sonnet-4-6',
+      effort: row.effort ?? 'medium',
+      workingDir: row.working_dir ?? '/tmp/orca-pr4-host',
+      providerId: row.provider_id ?? 'prov-pr4',
+      permissionMode: row.permission_mode ?? 'default',
+      planModeEnabled: false,
+      orcaRole: row.orca_role ?? null,
+      workspaceKind: row.workspace_kind ?? 'project',
+    };
+  };
+
+  const deliveredTurns = new Map();
+  const steeredTurns = new Map();
+  const origCreate = maker.createSession.bind(maker);
+  maker.createSession = async (createOpts) => {
+    const session = await origCreate(createOpts);
+    const origSteer = session.steer.bind(session);
+    session.steer = async (payload, steerOpts = {}) => {
+      if (opts.onSteerToAgent) {
+        await opts.onSteerToAgent(session.id, payload, steerOpts);
+      }
+      const res = await origSteer(payload, steerOpts);
+      const list = steeredTurns.get(session.id) ?? [];
+      list.push({
+        clientId: steerOpts?.clientId ?? steerOpts?.messageUuid ?? 'steer',
+        text: typeof payload === 'string' ? payload : String(payload.content),
+      });
+      steeredTurns.set(session.id, list);
+      return res;
+    };
+    return session;
+  };
+  maker.onSent((sid) => {
+    const s = maker.getSession(sid);
+    const lastText = s?.sent.at(-1);
+    const lastOpts = s?.sendOptions.at(-1);
+    if (lastText !== undefined) {
+      const list = deliveredTurns.get(sid) ?? [];
+      const row = opened.db
+        .prepare(`SELECT client_id FROM messages WHERE session_id = ? AND role = 'user' ORDER BY rowid DESC LIMIT 1`)
+        .get(sid);
+      const cid = lastOpts?.persistUserMessage?.clientId ?? lastOpts?.clientId ?? row?.client_id ?? 'unknown';
+      list.push({ clientId: cid, text: String(lastText) });
+      deliveredTurns.set(sid, list);
+    }
+  });
+
+  let orcaRef = null;
+  const input = createInputQueue({
+    maintenance,
+    getMaker: () => maker,
+    getOwner: getCurrentDbClientSnapshot,
+    getOrca: () => orcaRef,
+    readSession,
+    persistMessage: persist,
+    readAuthorizationHistory: async () => [],
+    statDirectory: async () => ({ isDirectory: () => true }),
+    hub: hubEvents,
+    persistQueueSnapshot: saveAgentInputQueueSnapshot,
+    loadQueueSnapshot: loadAgentInputQueueSnapshotState,
+    getPersistedClientIds: getPersistedInputClientIds,
+    readPersistedInputReceipts: readPersistedInputReceiptStates,
+    loadClearBoundary: async () => null,
+    assertProviderExecutionSupported() {},
+    admitLocalRoute: async () => {},
+  });
+
+  const orca = createHostOrca({
+    captureNewWork: maintenance.captureAdmission,
+    profileDir,
+    ownerDir: profileDir,
+    current: () => getActiveAppSession().dataOwnerId === ownerId,
+    getMaker: () => maker,
+    input,
+    selection: { admitLocalRoute: async () => {}, assertReviewSettingsUnlocked: async () => {}, pendingSwitches },
+    modelGroups: {},
+    readProviderViews: async () => [provider],
+    assertProviderExecutionSupported() {},
+    readClaudeApiKey: () => null,
+    admitPluginEngine: () => { throw new Error('no plugin engine'); },
+    selfDeviceId: () => 'host-pr4-real',
+    remoteInvoke: async () => { throw new Error('no remote'); },
+    listDevices: () => [],
+    hasConfirmationChannel: () => false,
+    t: (k) => k,
+    publish: hubEvents.publish,
+  });
+  orcaRef = orca;
+  await orca.initialize();
+  input.assertOrcaDispatchAllowed();
+  bindOrcaTeamStoreOutput({ broadcastSessionPatch: () => {}, compactSessionToolResults: async () => {} });
+
+  const coordinator = input.orcaCoordinator();
+  const terminalSettledCounts = new Map();
+  const origHandleTerminal = orca.team.handleWorkerTerminalTurn.bind(orca.team);
+  orca.team.handleWorkerTerminalTurn = async (params) => {
+    try {
+      return await origHandleTerminal(params);
+    } finally {
+      terminalSettledCounts.set(params.sessionId, (terminalSettledCounts.get(params.sessionId) ?? 0) + 1);
+    }
+  };
+
+  const finishTurn = async (sid, finalText, status = 'done') => {
+    const sess = maker.getSession(sid);
+    assert.ok(sess, `expected live session for ${sid}`);
+    const row = opened.db.prepare(`SELECT orca_role FROM sessions WHERE id = ?`).get(sid);
+    const isWorker = row?.orca_role === 'worker';
+    const beforeCount = terminalSettledCounts.get(sid) ?? 0;
+    if (finalText) {
+      sess.emit({ type: 'text', source: 'claude-code', data: { text: finalText } });
+    }
+    if (status === 'error') {
+      sess.emit({ type: 'error', source: 'claude-code', data: { message: finalText || 'worker error' } });
+    } else {
+      sess.emit({ type: 'done', source: 'claude-code' });
+    }
+    if (isWorker) {
+      await settleUntil(
+        () => (terminalSettledCounts.get(sid) ?? 0) > beforeCount,
+        `worker terminal settled for ${sid}`,
+      );
+    } else {
+      await settleUntil(() => !sess.isTurnRunning(), `lead turn settled for ${sid}`);
+    }
+  };
+
+  const makeBusy = async (sid) => {
+    const existing = maker.getSession(sid);
+    if (existing?.isTurnRunning()) return existing;
+    const before = (deliveredTurns.get(sid) ?? []).length;
+    const linkRow = opened.db
+      .prepare(
+        `SELECT t.lead_session_id FROM orca_workers w JOIN orca_teams t ON t.id = w.team_id WHERE w.session_id = ? LIMIT 1`,
+      )
+      .get(sid);
+    assert.ok(linkRow?.lead_session_id, `expected worker link for ${sid}`);
+    const sent = await orca.team.sendToWorker({
+      callerLeadSessionId: linkRow.lead_session_id,
+      targetSessionId: sid,
+      message: `Busy placeholder work on ${sid}`,
+    });
+    assert.equal(sent.ok, true, JSON.stringify(sent));
+    await settleUntil(
+      () => (deliveredTurns.get(sid)?.length ?? 0) > before && maker.getSession(sid)?.isTurnRunning() === true,
+      `makeBusy active turn on ${sid}`,
+    );
+    return maker.getSession(sid);
+  };
+
+  const explicitReportToLead = async ({
+    workerSessionId,
+    workerId,
+    leadSessionId,
+    message,
+    assignmentId,
+    assignmentIds,
+    reportId,
+    adoptedMessageIds,
+    correctsMessageId,
+    teamId,
+  }) => {
+    const finish = orca.team.captureLocalWorkerReport(workerSessionId, {
+      ...(assignmentId ? { assignmentId } : {}),
+      ...(assignmentIds ? { assignmentIds } : {}),
+    });
+    const res = await orca.dispatcher.dispatchOrEnqueueOrcaInterAgentMessage({
+      targetSessionId: leadSessionId,
+      rawContent: message,
+      source: 'worker',
+      senderLabel: workerId,
+      workerId,
+      ...(reportId ? { reportClientId: reportId } : {}),
+      ...(assignmentId ? { senderMessageClientId: assignmentId } : {}),
+      meta: { source: 'host-test/explicit-report', context: `explicit/${workerId}` },
+    });
+    if (res.ok) {
+      await finish(true, res.mode === 'queued' ? { delivered: false, queuedMessageId: res.clientId } : { delivered: true });
+      if (teamId && reportId && (adoptedMessageIds?.length || correctsMessageId)) {
+        await orca.peerCollabHub.recordLeadReportAdoption({
+          teamId,
+          reporterSessionId: workerSessionId,
+          leadSessionId,
+          reportId,
+          adoptedMessageIds: adoptedMessageIds ?? [],
+          ...(correctsMessageId ? { correctsMessageId } : {}),
+          summary: message,
+        });
+      }
+    } else {
+      const unknown = res.dispatchOutcome.kind === 'host-send' && res.dispatchOutcome.code === 'DELIVERY_UNKNOWN';
+      await finish(unknown, { delivered: false, ...(unknown ? { deliveryUnknown: true } : {}) });
+    }
+    return res;
+  };
+
+  let closed = false;
+  const closeWithoutDelete = async () => {
+    if (closed) return;
+    closed = true;
+    await orca.close().catch(() => {});
+    await input.dispose?.().catch(() => {});
+    await baseDbClient.dispose().catch(() => {});
+  };
+
+  const env = {
+    profileDir,
+    ownerId,
+    rawDb: opened.db,
+    txLog,
+    maker,
+    input,
+    coordinator,
+    orca,
+    hub: orca.peerCollabHub,
+    team: orca.team,
+    deliveredTurns,
+    steeredTurns,
+    finishTurn,
+    makeBusy,
+    explicitReportToLead,
+    closeWithoutDelete,
+  };
+  cleanupEnvs.push(env);
+  return env;
+}
+
+test('4.01-N: Host 4-worker parallel collaboration yields 2 Lead reports, 0 relays, 0 raw peer CC, 0 unanswered', async () => {
+  await withPeerCollabFlag(true, async () => {
+    const h = await openRealHostOrcaEnv();
+    seedTeam(h.rawDb, 'team-h401', 'lead-h401', [
+      { workerId: 'wh-dev', sessionId: 'sh-dev', label: 'Dev' },
+      { workerId: 'wh-rev', sessionId: 'sh-rev', label: 'Reviewer' },
+      { workerId: 'wh-qa', sessionId: 'sh-qa', label: 'Tester' },
+      { workerId: 'wh-doc', sessionId: 'sh-doc', label: 'Docs' },
+    ]);
+    await h.hub.setTeamLinks({
+      teamId: 'team-h401',
+      actor: 'lead',
+      changes: [
+        { memberASessionId: 'sh-dev', memberBSessionId: 'sh-rev', action: 'connect' },
+        { memberASessionId: 'sh-qa', memberBSessionId: 'sh-doc', action: 'connect' },
+      ],
+    });
+
+    const devAssign = await h.team.sendToWorker({
+      callerLeadSessionId: 'lead-h401',
+      targetSessionId: 'sh-dev',
+      message: 'Implement API change after Reviewer confirms schema',
+    });
+    const revAssign = await h.team.sendToWorker({
+      callerLeadSessionId: 'lead-h401',
+      targetSessionId: 'sh-rev',
+      message: 'Complete security audit for release',
+    });
+    assert.equal(devAssign.ok && revAssign.ok, true);
+    await settleUntil(() => (h.deliveredTurns.get('sh-dev')?.length ?? 0) === 1, 'Dev received Lead assignment');
+    await settleUntil(() => (h.deliveredTurns.get('sh-rev')?.length ?? 0) === 1, 'Reviewer received Lead assignment');
+    const devAssignmentId = h.deliveredTurns.get('sh-dev').at(-1).clientId;
+    const revAssignmentId = h.deliveredTurns.get('sh-rev').at(-1).clientId;
+
+    const q1 = await h.hub.sendPeerMessage({
+      senderSessionId: 'sh-dev',
+      recipientSessionId: 'sh-rev',
+      requestId: 'h401-q1',
+      assignmentId: devAssignmentId,
+      body: 'HOST_PEER_Q1_SCHEMA',
+    });
+    const q2 = await h.hub.sendPeerMessage({
+      senderSessionId: 'sh-dev',
+      recipientSessionId: 'sh-rev',
+      requestId: 'h401-q2',
+      assignmentId: devAssignmentId,
+      body: 'HOST_PEER_Q2_COMPAT',
+    });
+    assert.equal(q1.ok && q1.dispatchMode === 'queued', true);
+    assert.equal(q2.ok && q2.dispatchMode === 'queued', true);
+
+    await h.finishTurn('sh-dev', 'Waiting for Reviewer on Q1 and Q2');
+    assert.equal((h.deliveredTurns.get('lead-h401') ?? []).length, 0);
+    assert.equal(h.team.getWorkerPendingLeadAssignments('sh-dev').find((a) => a.assignmentId === devAssignmentId)?.status, 'waiting_peer');
+
+    const qaToDoc = await h.hub.sendPeerMessage({
+      senderSessionId: 'sh-qa',
+      recipientSessionId: 'sh-doc',
+      requestId: 'h401-qa-doc',
+      body: 'HOST_PEER_VERSION_2_4',
+    });
+    assert.equal(qaToDoc.ok, true);
+    await settleUntil(() => (h.deliveredTurns.get('sh-doc')?.length ?? 0) === 1, 'Docs received Tester question');
+    const docToQa = await h.hub.sendPeerMessage({
+      senderSessionId: 'sh-doc',
+      recipientSessionId: 'sh-qa',
+      requestId: 'h401-doc-qa',
+      messageKind: 'reply',
+      expectsReply: false,
+      replyToMessageIds: [qaToDoc.message.id],
+      body: 'HOST_PEER_CONFIRMED_2_4',
+    });
+    assert.equal(docToQa.ok, true);
+    await settleUntil(() => (h.deliveredTurns.get('sh-qa')?.length ?? 0) === 1, 'Tester received Docs reply');
+    await h.finishTurn('sh-doc', 'Confirmed 2.4 with Tester');
+    await h.finishTurn('sh-qa', 'Docs confirmed 2.4');
+    assert.equal((h.deliveredTurns.get('lead-h401') ?? []).length, 0);
+
+    await h.explicitReportToLead({
+      workerSessionId: 'sh-rev',
+      workerId: 'wh-rev',
+      leadSessionId: 'lead-h401',
+      assignmentId: revAssignmentId,
+      message: 'HOST_FINAL_REVIEWER_AUDIT_OK',
+    });
+    await settleUntil(() => (h.deliveredTurns.get('lead-h401')?.length ?? 0) === 1, 'Lead received Reviewer report');
+    await h.finishTurn('lead-h401', 'Ack Reviewer');
+    await h.finishTurn('sh-rev', 'Audit finished');
+
+    await settleUntil(
+      () => (h.deliveredTurns.get('sh-rev')?.length ?? 0) === 2,
+      'Reviewer dequeues Dev Q1+Q2 in one batched turn',
+    );
+    const revBatchText = h.deliveredTurns.get('sh-rev')[1].text;
+    assert.equal(revBatchText.includes('HOST_PEER_Q1_SCHEMA'), true);
+    assert.equal(revBatchText.includes('HOST_PEER_Q2_COMPAT'), true);
+
+    const revReply = await h.hub.sendPeerMessage({
+      senderSessionId: 'sh-rev',
+      recipientSessionId: 'sh-dev',
+      requestId: 'h401-rev-reply',
+      messageKind: 'reply',
+      expectsReply: false,
+      replyToMessageIds: [q1.message.id, q2.message.id],
+      body: 'HOST_SCHEMA_OK_AND_COMPAT_OK',
+    });
+    assert.equal(revReply.ok, true);
+    await settleUntil(
+      () => (h.deliveredTurns.get('sh-dev') ?? []).some((t) => t.text.includes('HOST_SCHEMA_OK_AND_COMPAT_OK')),
+      'Dev received Reviewer reply',
+    );
+    await h.finishTurn('sh-rev', 'Answered Dev');
+    assert.equal((h.deliveredTurns.get('lead-h401') ?? []).length, 1);
+
+    await h.explicitReportToLead({
+      workerSessionId: 'sh-dev',
+      workerId: 'wh-dev',
+      leadSessionId: 'lead-h401',
+      assignmentId: devAssignmentId,
+      message: 'HOST_FINAL_DEV_API_DONE',
+    });
+    await settleUntil(() => (h.deliveredTurns.get('lead-h401')?.length ?? 0) === 2, 'Lead received Dev report');
+    await h.finishTurn('lead-h401', 'Ack Dev');
+    await h.finishTurn('sh-dev', 'Dev completed');
+
+    const leadTurns = h.deliveredTurns.get('lead-h401') ?? [];
+    assert.equal(leadTurns.length, 2);
+    const joined = leadTurns.map((t) => t.text).join('\n');
+    assert.equal(joined.includes('HOST_FINAL_REVIEWER_AUDIT_OK'), true);
+    assert.equal(joined.includes('HOST_FINAL_DEV_API_DONE'), true);
+    assert.equal(joined.includes('HOST_PEER_Q1_SCHEMA') || joined.includes('HOST_PEER_VERSION_2_4'), false);
+    await h.closeWithoutDelete();
+  });
+});
+
+test('4.02-N: Host A waits on Linux while B runs independently across all 5 reply timings', async () => {
+  await withPeerCollabFlag(true, async () => {
+    for (const timing of ['before-B', 'early-B', 'mid-B', 'late-B', 'after-B']) {
+      const h = await openRealHostOrcaEnv();
+      const teamId = `team-h402-${timing}`;
+      const leadSid = `lead-h402-${timing}`;
+      const wSid = `sh-main-${timing}`;
+      const linuxSid = `sh-lin-${timing}`;
+      seedTeam(h.rawDb, teamId, leadSid, [
+        { workerId: `wh-main-${timing}`, sessionId: wSid, label: 'Main' },
+        { workerId: `wh-lin-${timing}`, sessionId: linuxSid, label: 'Linux' },
+      ]);
+      await h.hub.setTeamLinks({
+        teamId,
+        actor: 'lead',
+        changes: [{ memberASessionId: wSid, memberBSessionId: linuxSid, action: 'connect' }],
+      });
+
+      const aRes = await h.team.sendToWorker({
+        callerLeadSessionId: leadSid,
+        targetSessionId: wSid,
+        message: 'Task A: wait for Linux pass rate',
+      });
+      assert.equal(aRes.ok, true);
+      await settleUntil(() => (h.deliveredTurns.get(wSid)?.length ?? 0) === 1, `${timing}: A arrived`);
+      const idA = h.deliveredTurns.get(wSid).at(-1).clientId;
+
+      const qLinux = await h.hub.sendPeerMessage({
+        senderSessionId: wSid,
+        recipientSessionId: linuxSid,
+        requestId: `h-q-lin-${timing}`,
+        assignmentId: idA,
+        body: 'Report Linux pass rate',
+      });
+      assert.equal(qLinux.ok, true);
+      await settleUntil(() => (h.deliveredTurns.get(linuxSid)?.length ?? 0) === 1, `${timing}: Linux got question`);
+
+      await h.finishTurn(wSid, '正在等 Linux 结果');
+      assert.equal((h.deliveredTurns.get(leadSid) ?? []).length, 0);
+      assert.equal(h.team.getWorkerPendingLeadAssignments(wSid).find((x) => x.assignmentId === idA)?.status, 'waiting_peer');
+
+      const sendLinuxReply = async () => {
+        const rep = await h.hub.sendPeerMessage({
+          senderSessionId: linuxSid,
+          recipientSessionId: wSid,
+          requestId: `h-r-lin-${timing}`,
+          messageKind: 'reply',
+          expectsReply: false,
+          replyToMessageIds: [qLinux.message.id],
+          assignmentId: idA,
+          body: 'HOST_LINUX_PASS_98',
+        });
+        assert.equal(rep.ok, true);
+        await h.finishTurn(linuxSid, 'Sent Linux 98%');
+        return rep;
+      };
+
+      if (timing === 'before-B') {
+        await sendLinuxReply();
+        await settleUntil(
+          () => (h.deliveredTurns.get(wSid) ?? []).some((t) => t.text.includes('HOST_LINUX_PASS_98')),
+          `${timing}: Main got Linux reply`,
+        );
+        await h.finishTurn(wSid, 'HOST_TASK_A_LINUX_98');
+        await settleUntil(
+          () => (h.deliveredTurns.get(leadSid) ?? []).some((t) => t.text.includes('HOST_TASK_A_LINUX_98')),
+          `${timing}: Lead got Task A`,
+        );
+        await h.finishTurn(leadSid, 'Ack A');
+
+        const bRes = await h.team.sendToWorker({
+          callerLeadSessionId: leadSid,
+          targetSessionId: wSid,
+          message: 'Task B: count team members',
+        });
+        assert.equal(bRes.ok, true);
+        await settleUntil(
+          () => (h.deliveredTurns.get(wSid) ?? []).some((t) => t.text.includes('Task B')),
+          `${timing}: Main got Task B`,
+        );
+        await h.finishTurn(wSid, 'HOST_TASK_B_4_MEMBERS');
+        await settleUntil(
+          () => (h.deliveredTurns.get(leadSid) ?? []).some((t) => t.text.includes('HOST_TASK_B_4_MEMBERS')),
+          `${timing}: Lead got Task B`,
+        );
+        await h.finishTurn(leadSid, 'Ack B');
+      } else if (timing === 'after-B') {
+        const bRes = await h.team.sendToWorker({
+          callerLeadSessionId: leadSid,
+          targetSessionId: wSid,
+          message: 'Task B: count team members',
+        });
+        assert.equal(bRes.ok, true);
+        await settleUntil(
+          () => (h.deliveredTurns.get(wSid) ?? []).some((t) => t.text.includes('Task B')),
+          `${timing}: Main got Task B`,
+        );
+        await h.finishTurn(wSid, 'HOST_TASK_B_4_MEMBERS');
+        await settleUntil(
+          () => (h.deliveredTurns.get(leadSid) ?? []).some((t) => t.text.includes('HOST_TASK_B_4_MEMBERS')),
+          `${timing}: Lead got Task B`,
+        );
+        await h.finishTurn(leadSid, 'Ack B');
+        assert.equal(h.team.getWorkerPendingLeadAssignments(wSid).find((x) => x.assignmentId === idA)?.status, 'waiting_peer');
+
+        await sendLinuxReply();
+        await settleUntil(
+          () => (h.deliveredTurns.get(wSid) ?? []).some((t) => t.text.includes('HOST_LINUX_PASS_98')),
+          `${timing}: Main got Linux reply`,
+        );
+        await h.finishTurn(wSid, 'HOST_TASK_A_LINUX_98');
+        await settleUntil(
+          () => (h.deliveredTurns.get(leadSid) ?? []).some((t) => t.text.includes('HOST_TASK_A_LINUX_98')),
+          `${timing}: Lead got Task A`,
+        );
+        await h.finishTurn(leadSid, 'Ack A');
+      } else {
+        const bRes = await h.team.sendToWorker({
+          callerLeadSessionId: leadSid,
+          targetSessionId: wSid,
+          message: 'Task B: count team members',
+        });
+        assert.equal(bRes.ok, true);
+        await settleUntil(
+          () => (h.deliveredTurns.get(wSid) ?? []).some((t) => t.text.includes('Task B')),
+          `${timing}: Main got Task B`,
+        );
+        const rep = await sendLinuxReply();
+        assert.equal(rep.ok && rep.dispatchMode === 'queued', true);
+
+        const sess = h.maker.getSession(wSid);
+        const midEval = await h.hub.evaluateWorkerTurnPeerState({
+          sessionId: wSid,
+          deliveredTurn: h.coordinator.getActiveTurnDeliveredInputs(wSid, {
+            vendorTurnGeneration: sess.getTurnGeneration(),
+            sessionInstanceId: sess.instanceId,
+          }),
+          finalText: 'HOST_TASK_B_4_MEMBERS',
+          status: 'done',
+        });
+        assert.equal(midEval.suppressedReaskQuestionIds.includes(qLinux.message.id), true);
+        assert.equal(midEval.waitingLeadAssignmentIds.includes(idA), true);
+
+        await h.finishTurn(wSid, 'HOST_TASK_B_4_MEMBERS');
+        await settleUntil(
+          () => (h.deliveredTurns.get(leadSid) ?? []).some((t) => t.text.includes('HOST_TASK_B_4_MEMBERS')),
+          `${timing}: Lead got Task B`,
+        );
+        await h.finishTurn(leadSid, 'Ack B');
+
+        await settleUntil(
+          () =>
+            (h.deliveredTurns.get(wSid) ?? []).some((t) => t.text.includes('HOST_LINUX_PASS_98'))
+            && h.coordinator.getActiveInputClientIds(wSid).includes(rep.message.id),
+          `${timing}: Linux reply dequeued into next turn`,
+        );
+        await h.finishTurn(wSid, 'HOST_TASK_A_LINUX_98');
+        await settleUntil(
+          () => (h.deliveredTurns.get(leadSid) ?? []).some((t) => t.text.includes('HOST_TASK_A_LINUX_98')),
+          `${timing}: Lead got Task A`,
+        );
+        await h.finishTurn(leadSid, 'Ack A');
+      }
+
+      const leadMsgs = (h.deliveredTurns.get(leadSid) ?? []).map((t) => t.text);
+      assert.equal(leadMsgs.length, 2);
+      assert.equal(leadMsgs.some((m) => m.includes('正在等')), false);
+      assert.equal(leadMsgs.filter((m) => m.includes('HOST_TASK_A_LINUX_98')).length, 1);
+      assert.equal(leadMsgs.filter((m) => m.includes('HOST_TASK_B_4_MEMBERS')).length, 1);
+      await h.closeWithoutDelete();
+    }
+  });
+});
+
+test('4.03-N: Host shared multi-assignment turns emit 1 unattributed reminder without copying text, stay idempotent, and preserve downstream waits', async () => {
+  await withPeerCollabFlag(true, async () => {
+    const h = await openRealHostOrcaEnv();
+    seedTeam(h.rawDb, 'team-h403', 'lead-h403', [
+      { workerId: 'wh-main', sessionId: 'sh-main', label: 'Main' },
+      { workerId: 'wh-peer', sessionId: 'sh-peer', label: 'Peer' },
+      { workerId: 'wh-peer2', sessionId: 'sh-peer2', label: 'Peer2' },
+    ]);
+    await h.hub.setTeamLinks({
+      teamId: 'team-h403',
+      actor: 'lead',
+      changes: [
+        { memberASessionId: 'sh-main', memberBSessionId: 'sh-peer', action: 'connect' },
+        { memberASessionId: 'sh-main', memberBSessionId: 'sh-peer2', action: 'connect' },
+      ],
+    });
+
+    const aRes = await h.team.sendToWorker({ callerLeadSessionId: 'lead-h403', targetSessionId: 'sh-main', message: 'Assign A' });
+    assert.equal(aRes.ok, true);
+    await settleUntil(() => (h.deliveredTurns.get('sh-main')?.length ?? 0) === 1, 'A arrived');
+    const idA = h.deliveredTurns.get('sh-main').at(-1).clientId;
+    const qA = await h.hub.sendPeerMessage({
+      senderSessionId: 'sh-main',
+      recipientSessionId: 'sh-peer',
+      requestId: 'h403-qa',
+      assignmentId: idA,
+      body: 'Question A',
+    });
+    await h.finishTurn('sh-main', 'Waiting A');
+
+    const bRes = await h.team.sendToWorker({ callerLeadSessionId: 'lead-h403', targetSessionId: 'sh-main', message: 'Assign B' });
+    assert.equal(bRes.ok, true);
+    await settleUntil(() => (h.deliveredTurns.get('sh-main')?.length ?? 0) === 2, 'B arrived');
+    const idB = h.deliveredTurns.get('sh-main').at(-1).clientId;
+    const qB = await h.hub.sendPeerMessage({
+      senderSessionId: 'sh-main',
+      recipientSessionId: 'sh-peer',
+      requestId: 'h403-qb',
+      assignmentId: idB,
+      body: 'Question B',
+    });
+    await h.finishTurn('sh-main', 'Waiting B');
+    assert.equal(qA.ok && qB.ok, true);
+
+    await h.hub.sendPeerMessage({
+      senderSessionId: 'sh-peer',
+      recipientSessionId: 'sh-main',
+      requestId: 'h403-reply-ab',
+      messageKind: 'reply',
+      expectsReply: false,
+      replyToMessageIds: [qA.message.id, qB.message.id],
+      body: 'HOST_ANSWER_FOR_A_AND_B',
+    });
+    await settleUntil(
+      () => (h.deliveredTurns.get('sh-main') ?? []).some((t) => t.text.includes('HOST_ANSWER_FOR_A_AND_B')),
+      'Main got shared reply',
+    );
+    await h.finishTurn('sh-peer', 'Replied A+B');
+    const sessMain = h.maker.getSession('sh-main');
+    const dupCapture = h.team.captureWorkerTerminalTurn('sh-main', {
+      vendorTurnGeneration: sessMain.getTurnGeneration(),
+      sessionInstanceId: sessMain.instanceId,
+    });
+    await h.finishTurn('sh-main', 'HOST_MIXED_TEXT_NEVER_DUPLICATE');
+    await settleUntil(() => (h.deliveredTurns.get('lead-h403')?.length ?? 0) === 1, 'Lead got 1 unattributed reminder');
+    await h.finishTurn('lead-h403', 'Ack reminder');
+
+    const reminder = h.deliveredTurns.get('lead-h403')[0].text;
+    assert.equal(reminder.includes('HOST_MIXED_TEXT_NEVER_DUPLICATE'), false);
+    assert.equal(reminder.includes(idA), true);
+    assert.equal(reminder.includes(idB), true);
+    assert.equal(h.team.getWorkerPendingLeadAssignments('sh-main').find((x) => x.assignmentId === idA)?.status, 'reminded');
+    assert.equal(h.team.getWorkerPendingLeadAssignments('sh-main').find((x) => x.assignmentId === idB)?.status, 'reminded');
+    assert.equal(h.team.hasPendingWorkerReport('sh-main'), false);
+
+    await h.team.handleWorkerTerminalTurn({
+      sessionId: 'sh-main',
+      status: 'done',
+      finalText: 'HOST_MIXED_TEXT_NEVER_DUPLICATE',
+      capture: dupCapture,
+    });
+    assert.equal((h.deliveredTurns.get('lead-h403') ?? []).length, 1);
+
+    const cRes = await h.team.sendToWorker({ callerLeadSessionId: 'lead-h403', targetSessionId: 'sh-main', message: 'Assign C' });
+    assert.equal(cRes.ok, true);
+    await settleUntil(() => (h.deliveredTurns.get('sh-main') ?? []).some((t) => t.text.includes('Assign C')), 'C arrived');
+    const idC = h.deliveredTurns.get('sh-main').at(-1).clientId;
+    const qC = await h.hub.sendPeerMessage({
+      senderSessionId: 'sh-main',
+      recipientSessionId: 'sh-peer',
+      requestId: 'h403-qc',
+      assignmentId: idC,
+      body: 'Question C',
+    });
+    await h.finishTurn('sh-main', 'Waiting C');
+
+    const dRes = await h.team.sendToWorker({ callerLeadSessionId: 'lead-h403', targetSessionId: 'sh-main', message: 'Assign D' });
+    assert.equal(dRes.ok, true);
+    await settleUntil(() => (h.deliveredTurns.get('sh-main') ?? []).some((t) => t.text.includes('Assign D')), 'D arrived');
+    const idD = h.deliveredTurns.get('sh-main').at(-1).clientId;
+    const qD2 = await h.hub.sendPeerMessage({
+      senderSessionId: 'sh-main',
+      recipientSessionId: 'sh-peer2',
+      requestId: 'h403-qd2',
+      assignmentId: idD,
+      body: 'Downstream wait D',
+    });
+    assert.equal(qC.ok && qD2.ok, true);
+
+    const steerReplyC = await h.hub.sendPeerMessage({
+      senderSessionId: 'sh-peer',
+      recipientSessionId: 'sh-main',
+      requestId: 'h403-rc-steer',
+      messageKind: 'reply',
+      expectsReply: false,
+      replyToMessageIds: [qC.message.id],
+      delivery: 'steer',
+      body: 'HOST_STEERED_REPLY_C',
+    });
+    assert.equal(steerReplyC.ok && steerReplyC.dispatchMode === 'steered', true);
+
+    await h.explicitReportToLead({
+      workerSessionId: 'sh-main',
+      workerId: 'wh-main',
+      leadSessionId: 'lead-h403',
+      assignmentId: idC,
+      message: 'HOST_EXPLICIT_REPORT_C_ONLY',
+    });
+    await settleUntil(() => (h.deliveredTurns.get('lead-h403')?.length ?? 0) === 2, 'Lead got explicit C report');
+    await h.finishTurn('lead-h403', 'Ack C');
+    await h.finishTurn('sh-main', 'Submitted C, still waiting on Peer2 for D');
+
+    assert.equal((h.deliveredTurns.get('lead-h403') ?? []).length, 2);
+    assert.equal(h.team.getWorkerPendingLeadAssignments('sh-main').find((x) => x.assignmentId === idC)?.status, 'settled');
+    assert.equal(h.team.getWorkerPendingLeadAssignments('sh-main').find((x) => x.assignmentId === idD)?.status, 'waiting_peer');
+    assert.equal(h.team.hasPendingWorkerReport('sh-main'), true);
+    await h.closeWithoutDelete();
+  });
+});
+
+test('4.04-N: Host withdrawn peer reply handles same-turn replacement, missing-reply notice, and mixed-turn non-leak', async () => {
+  await withPeerCollabFlag(true, async () => {
+    const h = await openRealHostOrcaEnv();
+    seedTeam(h.rawDb, 'team-h404', 'lead-h404', [
+      { workerId: 'wh-a', sessionId: 'sh-a', label: 'Alice' },
+      { workerId: 'wh-b', sessionId: 'sh-b', label: 'Bob' },
+      { workerId: 'wh-c', sessionId: 'sh-c', label: 'Carol' },
+    ]);
+    await h.hub.setTeamLinks({
+      teamId: 'team-h404',
+      actor: 'lead',
+      changes: [
+        { memberASessionId: 'sh-a', memberBSessionId: 'sh-b', action: 'connect' },
+        { memberASessionId: 'sh-c', memberBSessionId: 'sh-b', action: 'connect' },
+      ],
+    });
+
+    const q1 = await h.hub.sendPeerMessage({
+      senderSessionId: 'sh-a',
+      recipientSessionId: 'sh-b',
+      requestId: 'h404-q1',
+      body: 'What is the build hash?',
+    });
+    assert.equal(q1.ok, true);
+    await settleUntil(() => (h.deliveredTurns.get('sh-b')?.length ?? 0) === 1, 'Bob got q1');
+
+    const liveA = await h.makeBusy('sh-a');
+    const wrong1 = await h.hub.sendPeerMessage({
+      senderSessionId: 'sh-b',
+      recipientSessionId: 'sh-a',
+      requestId: 'h404-r1-wrong',
+      messageKind: 'reply',
+      expectsReply: false,
+      replyToMessageIds: [q1.message.id],
+      body: 'HOST_WRONG_HASH',
+    });
+    assert.equal(wrong1.ok && wrong1.dispatchMode === 'queued', true, JSON.stringify(wrong1));
+    const cancelled = await h.hub.cancelPeerQueuedMessage({
+      callerSessionId: 'sh-b',
+      targetSessionId: 'sh-a',
+      messageId: wrong1.message.id,
+    });
+    assert.equal(cancelled.ok, true, JSON.stringify(cancelled));
+    const right1 = await h.hub.sendPeerMessage({
+      senderSessionId: 'sh-b',
+      recipientSessionId: 'sh-a',
+      requestId: 'h404-r1-right',
+      messageKind: 'reply',
+      expectsReply: false,
+      replyToMessageIds: [q1.message.id],
+      body: 'HOST_RIGHT_HASH',
+    });
+    assert.equal(right1.ok && right1.dispatchMode === 'queued', true);
+    await h.finishTurn('sh-b', 'Sent right hash');
+
+    liveA.emit({ type: 'done', source: 'claude-code' });
+    await settleUntil(
+      () => (h.deliveredTurns.get('sh-a') ?? []).some((t) => t.text.includes('HOST_RIGHT_HASH')),
+      'Alice received HOST_RIGHT_HASH',
+    );
+    const aTurns1 = h.deliveredTurns.get('sh-a') ?? [];
+    assert.equal(aTurns1.some((t) => t.text.includes('HOST_WRONG_HASH')), false);
+    assert.equal(aTurns1.some((t) => t.text.includes('peer_missing_reply')), false);
+    await h.finishTurn('sh-a', 'Got right hash');
+
+    const q2 = await h.hub.sendPeerMessage({
+      senderSessionId: 'sh-a',
+      recipientSessionId: 'sh-b',
+      requestId: 'h404-q2',
+      body: 'Need release notes',
+    });
+    assert.equal(q2.ok, true);
+    await settleUntil(() => (h.deliveredTurns.get('sh-b')?.length ?? 0) === 2, 'Bob got q2');
+
+    await h.makeBusy('sh-a');
+    const wrong2 = await h.hub.sendPeerMessage({
+      senderSessionId: 'sh-b',
+      recipientSessionId: 'sh-a',
+      requestId: 'h404-r2-wrong',
+      messageKind: 'reply',
+      expectsReply: false,
+      replyToMessageIds: [q2.message.id],
+      body: 'HOST_WRONG_NOTES',
+    });
+    assert.equal(wrong2.ok, true);
+    await h.hub.cancelPeerQueuedMessage({
+      callerSessionId: 'sh-b',
+      targetSessionId: 'sh-a',
+      messageId: wrong2.message.id,
+    });
+    await h.finishTurn('sh-a', 'Finished placeholder');
+    await h.finishTurn('sh-b', 'HOST_PURE_PEER_FALLBACK');
+    await settleUntil(
+      () => (h.deliveredTurns.get('sh-a') ?? []).some((t) => t.clientId === `orca-peer-noreply:${q2.message.id}`),
+      'Alice received pure-peer fallback notice for q2',
+    );
+    const noticeQ2 = (h.deliveredTurns.get('sh-a') ?? []).filter((t) => t.clientId === `orca-peer-noreply:${q2.message.id}`);
+    assert.equal(noticeQ2.length, 1);
+    assert.equal(noticeQ2[0].text.includes('HOST_PURE_PEER_FALLBACK'), true);
+    await h.finishTurn('sh-a', 'Handled q2');
+
+    const q3 = await h.hub.sendPeerMessage({
+      senderSessionId: 'sh-a',
+      recipientSessionId: 'sh-b',
+      requestId: 'h404-q3',
+      body: 'Need private status',
+    });
+    assert.equal(q3.ok, true);
+    await settleUntil(() => (h.deliveredTurns.get('sh-b')?.length ?? 0) === 3, 'Bob got q3');
+    const steerC = await h.hub.sendPeerMessage({
+      senderSessionId: 'sh-c',
+      recipientSessionId: 'sh-b',
+      requestId: 'h404-c-steer',
+      messageKind: 'notice',
+      expectsReply: false,
+      delivery: 'steer',
+      body: 'HOST_CAROL_PRIVATE_STEER',
+    });
+    assert.equal(steerC.ok && steerC.dispatchMode === 'steered', true);
+    await h.finishTurn('sh-b', 'HOST_MIXED_SECRET_MUST_NOT_LEAK');
+    await settleUntil(
+      () => (h.deliveredTurns.get('sh-a') ?? []).some((t) => t.clientId === `orca-peer-noreply:${q3.message.id}`),
+      'Alice received mixed-turn no-reply notice for q3',
+    );
+    const noticeQ3 = (h.deliveredTurns.get('sh-a') ?? []).filter((t) => t.clientId === `orca-peer-noreply:${q3.message.id}`);
+    assert.equal(noticeQ3.length, 1);
+    assert.equal(noticeQ3[0].text.includes('HOST_MIXED_SECRET_MUST_NOT_LEAK'), false);
+    await h.closeWithoutDelete();
+  });
+});
+
+test('4.05-N: Host explicit report racing with turn-end covers direct, queued, rejected, DELIVERY_UNKNOWN, late report, and manual stop', async () => {
+  await withPeerCollabFlag(true, async () => {
+    const h = await openRealHostOrcaEnv();
+    seedTeam(h.rawDb, 'team-h405', 'lead-h405', [
+      { workerId: 'wh-1', sessionId: 'sh-w1', label: 'Worker1' },
+    ]);
+
+    const t1 = await h.team.sendToWorker({ callerLeadSessionId: 'lead-h405', targetSessionId: 'sh-w1', message: 'Task 1 direct' });
+    assert.equal(t1.ok, true);
+    await settleUntil(() => (h.deliveredTurns.get('sh-w1')?.length ?? 0) === 1, 'T1 arrived');
+    const id1 = h.deliveredTurns.get('sh-w1').at(-1).clientId;
+    const finishDirect = h.team.captureLocalWorkerReport('sh-w1', { assignmentId: id1 });
+    const term1 = h.finishTurn('sh-w1', 'Direct text');
+    await finishDirect(true, { delivered: true });
+    await term1;
+    assert.equal((h.deliveredTurns.get('lead-h405') ?? []).length, 0);
+    assert.equal(h.team.getWorkerPendingLeadAssignments('sh-w1').find((a) => a.assignmentId === id1)?.status, 'settled');
+
+    const t2 = await h.team.sendToWorker({ callerLeadSessionId: 'lead-h405', targetSessionId: 'sh-w1', message: 'Task 2 queued' });
+    assert.equal(t2.ok, true);
+    await settleUntil(() => (h.deliveredTurns.get('sh-w1')?.length ?? 0) === 2, 'T2 arrived');
+    const id2 = h.deliveredTurns.get('sh-w1').at(-1).clientId;
+    const finishQueued = h.team.captureLocalWorkerReport('sh-w1', { assignmentId: id2 });
+    const term2 = h.finishTurn('sh-w1', 'Queued text');
+    await finishQueued(true, { delivered: false, queuedMessageId: 'host-lead-q-2' });
+    await term2;
+    assert.equal((h.deliveredTurns.get('lead-h405') ?? []).length, 0);
+    assert.equal(h.team.getWorkerPendingLeadAssignments('sh-w1').find((a) => a.assignmentId === id2)?.status, 'settled');
+
+    const t3 = await h.team.sendToWorker({ callerLeadSessionId: 'lead-h405', targetSessionId: 'sh-w1', message: 'Task 3 rejected' });
+    assert.equal(t3.ok, true);
+    await settleUntil(() => (h.deliveredTurns.get('sh-w1')?.length ?? 0) === 3, 'T3 arrived');
+    const id3 = h.deliveredTurns.get('sh-w1').at(-1).clientId;
+    const finishRejected = h.team.captureLocalWorkerReport('sh-w1', { assignmentId: id3 });
+    const term3 = h.finishTurn('sh-w1', 'HOST_FALLBACK_AFTER_REJECT');
+    await finishRejected(false, { delivered: false });
+    await term3;
+    await settleUntil(
+      () => (h.deliveredTurns.get('lead-h405') ?? []).some((t) => t.text.includes('HOST_FALLBACK_AFTER_REJECT')),
+      'Lead received AutoBridge fallback after rejected explicit report',
+    );
+    await h.finishTurn('lead-h405', 'Ack fallback');
+
+    const t4 = await h.team.sendToWorker({ callerLeadSessionId: 'lead-h405', targetSessionId: 'sh-w1', message: 'Task 4 unknown' });
+    assert.equal(t4.ok, true);
+    await settleUntil(() => (h.deliveredTurns.get('sh-w1')?.length ?? 0) === 4, 'T4 arrived');
+    const id4 = h.deliveredTurns.get('sh-w1').at(-1).clientId;
+    const finishUnknown = h.team.captureLocalWorkerReport('sh-w1', { assignmentId: id4 });
+    const term4 = h.finishTurn('sh-w1', 'HOST_UNKNOWN_MUST_NOT_RESEND');
+    await finishUnknown(true, { delivered: false });
+    await term4;
+    assert.equal((h.deliveredTurns.get('lead-h405') ?? []).length, 1);
+    assert.equal(h.team.getWorkerPendingLeadAssignments('sh-w1').find((a) => a.assignmentId === id4)?.status, 'delivery_unknown');
+
+    const t5 = await h.team.sendToWorker({ callerLeadSessionId: 'lead-h405', targetSessionId: 'sh-w1', message: 'Task 5 old' });
+    assert.equal(t5.ok, true);
+    await settleUntil(() => (h.deliveredTurns.get('sh-w1')?.length ?? 0) === 5, 'T5 arrived');
+    const id5 = h.deliveredTurns.get('sh-w1').at(-1).clientId;
+    const lateFinish5 = h.team.captureLocalWorkerReport('sh-w1', { assignmentId: id5 });
+    h.maker.getSession('sh-w1').emit({ type: 'done', source: 'claude-code' });
+    await settleUntil(() => !h.maker.getSession('sh-w1').isTurnRunning(), 'T5 runtime idle');
+    const t6 = await h.team.sendToWorker({ callerLeadSessionId: 'lead-h405', targetSessionId: 'sh-w1', message: 'Task 6 next' });
+    assert.equal(t6.ok, true);
+    await settleUntil(() => (h.deliveredTurns.get('sh-w1')?.length ?? 0) === 6, 'T6 arrived');
+    const id6 = h.deliveredTurns.get('sh-w1').at(-1).clientId;
+    await lateFinish5(true, { delivered: true });
+    assert.equal(h.team.getWorkerPendingLeadAssignments('sh-w1').find((a) => a.assignmentId === id5)?.status, 'settled');
+    assert.equal(h.team.getWorkerPendingLeadAssignments('sh-w1').find((a) => a.assignmentId === id6)?.status, 'active');
+    await h.finishTurn('sh-w1', 'HOST_TASK_6_AUTOBRIDGE');
+    await settleUntil(
+      () => (h.deliveredTurns.get('lead-h405') ?? []).some((t) => t.text.includes('HOST_TASK_6_AUTOBRIDGE')),
+      'Lead received Task 6 AutoBridge cleanly',
+    );
+    await h.finishTurn('lead-h405', 'Ack T6');
+
+    const t7 = await h.team.sendToWorker({ callerLeadSessionId: 'lead-h405', targetSessionId: 'sh-w1', message: 'Task 7 stop' });
+    assert.equal(t7.ok, true);
+    await settleUntil(() => (h.deliveredTurns.get('sh-w1')?.length ?? 0) === 7, 'T7 arrived');
+    const beforeStop = (h.deliveredTurns.get('lead-h405') ?? []).length;
+    markManualInterrupt('sh-w1', 'user_stop');
+    await h.finishTurn('sh-w1', 'HOST_STOPPED_OUTPUT');
+    assert.equal((h.deliveredTurns.get('lead-h405') ?? []).length, beforeStop);
+    await h.closeWithoutDelete();
+  });
+});
+
+test('4.06-N & 4.07-N: Host correction review lineage survives unrelated reports and restart, clears on revision, never guesses unadopted/plain', async () => {
+  await withPeerCollabFlag(true, async () => {
+    const h1 = await openRealHostOrcaEnv();
+    const { profileDir, ownerId } = h1;
+    seedTeam(h1.rawDb, 'team-h406', 'lead-h406', [
+      { workerId: 'wh-qa', sessionId: 'sh-qa', label: 'TotalTester' },
+      { workerId: 'wh-lin', sessionId: 'sh-lin', label: 'Linux' },
+      { workerId: 'wh-win', sessionId: 'sh-win', label: 'Windows' },
+      { workerId: 'wh-o1', sessionId: 'sh-o1', label: 'Other1' },
+      { workerId: 'wh-o2', sessionId: 'sh-o2', label: 'Other2' },
+      { workerId: 'wh-o3', sessionId: 'sh-o3', label: 'Other3' },
+    ]);
+    await h1.hub.setTeamLinks({
+      teamId: 'team-h406',
+      actor: 'lead',
+      changes: [
+        { memberASessionId: 'sh-qa', memberBSessionId: 'sh-lin', action: 'connect' },
+        { memberASessionId: 'sh-qa', memberBSessionId: 'sh-win', action: 'connect' },
+      ],
+    });
+
+    const mLin = await h1.hub.sendPeerMessage({
+      senderSessionId: 'sh-lin',
+      recipientSessionId: 'sh-qa',
+      requestId: 'h406-lin-1',
+      messageKind: 'notice',
+      expectsReply: false,
+      body: 'Linux 49/50 (98%)',
+    });
+    await settleUntil(() => (h1.deliveredTurns.get('sh-qa')?.length ?? 0) === 1, 'QA got Linux');
+    await h1.finishTurn('sh-qa', 'Noted Linux');
+
+    const mWin = await h1.hub.sendPeerMessage({
+      senderSessionId: 'sh-win',
+      recipientSessionId: 'sh-qa',
+      requestId: 'h406-win-1',
+      messageKind: 'notice',
+      expectsReply: false,
+      body: 'Windows 19/20 (95%)',
+    });
+    await settleUntil(() => (h1.deliveredTurns.get('sh-qa')?.length ?? 0) === 2, 'QA got Windows');
+    await h1.finishTurn('sh-qa', 'Noted Windows');
+
+    const mUnadopted = await h1.hub.sendPeerMessage({
+      senderSessionId: 'sh-lin',
+      recipientSessionId: 'sh-qa',
+      requestId: 'h406-unadopted',
+      messageKind: 'notice',
+      expectsReply: false,
+      body: 'Linux nightly bench 100/100',
+    });
+    await settleUntil(() => (h1.deliveredTurns.get('sh-qa')?.length ?? 0) === 3, 'QA got unadopted');
+    await h1.finishTurn('sh-qa', 'Noted unadopted');
+
+    const r1 = await h1.hub.recordLeadReportAdoption({
+      teamId: 'team-h406',
+      reporterSessionId: 'sh-qa',
+      leadSessionId: 'lead-h406',
+      reportId: 'host-rep-1',
+      adoptedMessageIds: [mLin.message.id, mWin.message.id],
+      summary: 'Recommend release: Linux 98%, Windows 95%',
+    });
+    assert.equal(r1.ok, true);
+
+    await h1.hub.sendPeerMessage({
+      senderSessionId: 'sh-lin',
+      recipientSessionId: 'sh-qa',
+      requestId: 'h407-corr-unadopted',
+      messageKind: 'correction',
+      expectsReply: false,
+      correctsMessageId: mUnadopted.message.id,
+      body: 'Nightly bench 90/100',
+    });
+    await settleUntil(() => (h1.deliveredTurns.get('sh-qa')?.length ?? 0) === 4, 'QA got unadopted corr');
+    await h1.finishTurn('sh-qa', 'Noted unadopted corr');
+
+    await h1.hub.sendPeerMessage({
+      senderSessionId: 'sh-lin',
+      recipientSessionId: 'sh-qa',
+      requestId: 'h407-plain-notice',
+      messageKind: 'notice',
+      expectsReply: false,
+      body: 'Plain text Linux maybe 90%',
+    });
+    await settleUntil(() => (h1.deliveredTurns.get('sh-qa')?.length ?? 0) === 5, 'QA got plain notice');
+    await h1.finishTurn('sh-qa', 'Noted plain');
+    assert.equal((h1.deliveredTurns.get('lead-h406') ?? []).length, 0);
+
+    const cLin = await h1.hub.sendPeerMessage({
+      senderSessionId: 'sh-lin',
+      recipientSessionId: 'sh-qa',
+      requestId: 'h406-corr-lin',
+      messageKind: 'correction',
+      expectsReply: false,
+      correctsMessageId: mLin.message.id,
+      body: 'Linux corrected to 47/50 (94%)',
+    });
+    assert.equal(cLin.ok, true);
+    await settleUntil(
+      () => (h1.deliveredTurns.get('lead-h406') ?? []).some((t) => t.clientId === `orca-peer-review:${r1.message.id}:${cLin.message.id}:lead`),
+      'Lead got Linux review notice',
+    );
+    await h1.finishTurn('lead-h406', 'Ack Linux review');
+    await h1.finishTurn('sh-qa', 'Received Linux corr');
+    await settleUntil(
+      () => (h1.deliveredTurns.get('sh-qa') ?? []).some((t) => t.clientId === `orca-peer-review:${r1.message.id}:${cLin.message.id}:reporter`),
+      'QA got Linux review notice',
+    );
+    await h1.finishTurn('sh-qa', 'Ack Linux review');
+
+    const cLinDup = await h1.hub.sendPeerMessage({
+      senderSessionId: 'sh-lin',
+      recipientSessionId: 'sh-qa',
+      requestId: 'h406-corr-lin',
+      messageKind: 'correction',
+      expectsReply: false,
+      correctsMessageId: mLin.message.id,
+      body: 'Linux corrected to 47/50 (94%)',
+    });
+    assert.equal(cLinDup.ok && cLinDup.deduplicated, true);
+
+    const cWin = await h1.hub.sendPeerMessage({
+      senderSessionId: 'sh-win',
+      recipientSessionId: 'sh-qa',
+      requestId: 'h406-corr-win',
+      messageKind: 'correction',
+      expectsReply: false,
+      correctsMessageId: mWin.message.id,
+      body: 'Windows corrected to 18/20 (90%)',
+    });
+    assert.equal(cWin.ok, true);
+    await settleUntil(
+      () => (h1.deliveredTurns.get('lead-h406') ?? []).some((t) => t.clientId === `orca-peer-review:${r1.message.id}:${cWin.message.id}:lead`),
+      'Lead got Windows review notice',
+    );
+    await h1.finishTurn('lead-h406', 'Ack Windows review');
+    await h1.finishTurn('sh-qa', 'Received Windows corr');
+    await settleUntil(
+      () => (h1.deliveredTurns.get('sh-qa') ?? []).some((t) => t.clientId === `orca-peer-review:${r1.message.id}:${cWin.message.id}:reporter`),
+      'QA got Windows review notice',
+    );
+    await h1.finishTurn('sh-qa', 'Ack Windows review');
+
+    for (const [idx, sid] of ['sh-o1', 'sh-o2', 'sh-o3'].entries()) {
+      await h1.explicitReportToLead({
+        workerSessionId: sid,
+        workerId: `wh-o${idx + 1}`,
+        leadSessionId: 'lead-h406',
+        message: `HOST_UNRELATED_REPORT_${idx + 1}`,
+      });
+      await settleUntil(
+        () => (h1.deliveredTurns.get('lead-h406') ?? []).some((t) => t.text.includes(`HOST_UNRELATED_REPORT_${idx + 1}`)),
+        `Lead got unrelated report ${idx + 1}`,
+      );
+      await h1.finishTurn('lead-h406', `Ack unrelated ${idx + 1}`);
+    }
+    await h1.closeWithoutDelete();
+
+    const h2 = await openRealHostOrcaEnv({ profileDir, ownerId });
+    const reviewsAfterRestart = await h2.hub.listPendingReportReviews({ teamId: 'team-h406', reportId: 'host-rep-1' });
+    assert.equal(reviewsAfterRestart.ok, true);
+    assert.deepEqual(
+      reviewsAfterRestart.reviews[0].pendingCorrections.map((c) => c.id).sort(),
+      [cLin.message.id, cWin.message.id].sort(),
+    );
+
+    const revPartial = await h2.hub.recordLeadReportAdoption({
+      teamId: 'team-h406',
+      reporterSessionId: 'sh-qa',
+      leadSessionId: 'lead-h406',
+      reportId: 'host-rep-2',
+      adoptedMessageIds: [cLin.message.id, mWin.message.id],
+      correctsMessageId: r1.message.id,
+      summary: 'Revised with Linux 94%',
+    });
+    assert.equal(revPartial.ok, true);
+    const reviewsAfterPartial = await h2.hub.listPendingReportReviews({ teamId: 'team-h406', reportId: 'host-rep-1' });
+    assert.deepEqual(reviewsAfterPartial.reviews[0].pendingCorrections.map((c) => c.id), [cWin.message.id]);
+
+    const revFinal = await h2.hub.recordLeadReportAdoption({
+      teamId: 'team-h406',
+      reporterSessionId: 'sh-qa',
+      leadSessionId: 'lead-h406',
+      reportId: 'host-rep-3',
+      adoptedMessageIds: [cLin.message.id, cWin.message.id],
+      correctsMessageId: r1.message.id,
+      summary: 'Final hold: Linux 94%, Windows 90%',
+    });
+    assert.equal(revFinal.ok, true);
+    const reviewsResolved = await h2.hub.listPendingReportReviews({ teamId: 'team-h406', reportId: 'host-rep-1' });
+    assert.equal(reviewsResolved.reviews[0].pendingCorrections.length, 0);
+    assert.equal(reviewsResolved.reviews[0].resolvedByReportId, revFinal.message.id);
+    await h2.closeWithoutDelete();
+  });
+});
+
+test('4.09-N: Host crash before void_notified_at delivers void notice strictly once across restart (direct & queued), plus mutual wait, archive, headless recovery, hot-off, and OFF zero-table access', async () => {
+  await withPeerCollabFlag(true, async () => {
+    let failDirectStampOnce = true;
+    const h1 = await openRealHostOrcaEnv({
+      onWrapTx: (txArgs) => {
+        if (txArgs.action === 'markVoidNotified' && failDirectStampOnce) {
+          failDirectStampOnce = false;
+          throw new Error('HOST_CRASH_BEFORE_VOID_NOTIFIED_AT');
+        }
+      },
+    });
+    const { profileDir, ownerId } = h1;
+    seedTeam(h1.rawDb, 'team-h409', 'lead-h409', [
+      { workerId: 'wh-a', sessionId: 'sh-a', label: 'Alice' },
+      { workerId: 'wh-b', sessionId: 'sh-b', label: 'Bob' },
+      { workerId: 'wh-c', sessionId: 'sh-c', label: 'Carol' },
+    ]);
+    await h1.hub.setTeamLinks({
+      teamId: 'team-h409',
+      actor: 'lead',
+      changes: [
+        { memberASessionId: 'sh-a', memberBSessionId: 'sh-b', action: 'connect' },
+        { memberASessionId: 'sh-a', memberBSessionId: 'sh-c', action: 'connect' },
+      ],
+    });
+
+    await h1.makeBusy('sh-b');
+    const voidTarget = await h1.hub.sendPeerMessage({
+      senderSessionId: 'sh-a',
+      recipientSessionId: 'sh-b',
+      requestId: 'h409-void-direct',
+      body: 'HOST_VOID_CRASH_DIRECT',
+    });
+    assert.equal(voidTarget.ok && voidTarget.dispatchMode === 'queued', true);
+    await awaitAgentInputQueueSnapshotPersistence('sh-b');
+
+    const disc = await h1.hub.setTeamLinks({
+      teamId: 'team-h409',
+      actor: 'user',
+      changes: [{ memberASessionId: 'sh-a', memberBSessionId: 'sh-b', action: 'disconnect' }],
+    });
+    assert.equal(disc.ok, true);
+    await settleUntil(
+      () => (h1.deliveredTurns.get('sh-a') ?? []).some((t) => t.clientId === `orca-peer-void:${voidTarget.message.id}`),
+      'Alice received direct void notice before crash',
+    );
+    const preRow = h1.rawDb
+      .prepare(`SELECT delivery_status, void_notified_at FROM orca_team_messages WHERE id = ?`)
+      .get(voidTarget.message.id);
+    assert.equal(preRow.delivery_status, 'voided_disconnected');
+    assert.equal(preRow.void_notified_at, null);
+    await h1.closeWithoutDelete();
+
+    const h2 = await openRealHostOrcaEnv({ profileDir, ownerId });
+    const recovered1 = await h2.hub.recoverPeerCollabOnStartup({ teamId: 'team-h409' });
+    assert.equal(recovered1.notifiedVoidMessageIds.includes(voidTarget.message.id), true);
+    assert.equal(
+      (h2.deliveredTurns.get('sh-a') ?? []).filter((t) => t.clientId === `orca-peer-void:${voidTarget.message.id}`).length,
+      0,
+    );
+    const persistedVoidCount = h2.rawDb
+      .prepare(`SELECT COUNT(*) AS n FROM messages WHERE session_id = 'sh-a' AND client_id = ?`)
+      .get(`orca-peer-void:${voidTarget.message.id}`);
+    assert.equal(persistedVoidCount.n, 1);
+    const postRow = h2.rawDb
+      .prepare(`SELECT void_notified_at FROM orca_team_messages WHERE id = ?`)
+      .get(voidTarget.message.id);
+    assert.notEqual(postRow.void_notified_at, null);
+
+    const qClarify1 = await h2.hub.sendPeerMessage({
+      senderSessionId: 'sh-a',
+      recipientSessionId: 'sh-c',
+      requestId: 'h409-clarify-1',
+      body: 'Need release checksum',
+    });
+    assert.equal(qClarify1.ok, true);
+    await settleUntil(() => (h2.deliveredTurns.get('sh-c')?.length ?? 0) === 1, 'Carol got clarify-1');
+    const liveA2 = await h2.makeBusy('sh-a');
+    const qClarify2 = await h2.hub.sendPeerMessage({
+      senderSessionId: 'sh-c',
+      recipientSessionId: 'sh-a',
+      requestId: 'h409-clarify-2',
+      body: 'Clarification: SHA-256 or SHA-512?',
+    });
+    assert.equal(qClarify2.ok && qClarify2.dispatchMode === 'queued', true);
+    const clarifyEval = await h2.hub.evaluateWorkerTurnPeerState({
+      sessionId: 'sh-c',
+      finalText: 'Asked Alice a clarifying question',
+      status: 'done',
+    });
+    assert.equal(clarifyEval.notifiedMutualWaitKeys.length, 0);
+
+    await h2.finishTurn('sh-c', 'Asked Alice clarification');
+    liveA2.emit({ type: 'done', source: 'claude-code' });
+    await settleUntil(
+      () => (h2.deliveredTurns.get('sh-a') ?? []).some((t) => t.text.includes('SHA-256 or SHA-512')),
+      'Alice received clarification question',
+    );
+    await h2.finishTurn('sh-a', 'Ended without answering Carol');
+    await settleUntil(
+      () => (h2.deliveredTurns.get('lead-h409') ?? []).some((t) => t.clientId.startsWith('orca-peer-mutual:')),
+      'Lead received mutual-wait escalation notice',
+    );
+    await h2.finishTurn('lead-h409', 'Ack mutual wait');
+    if (h2.maker.getSession('sh-a')?.isTurnRunning()) await h2.finishTurn('sh-a', 'Ack mutual');
+    if (h2.maker.getSession('sh-c')?.isTurnRunning()) await h2.finishTurn('sh-c', 'Ack mutual');
+
+    await h2.makeBusy('sh-c');
+    const qArch = await h2.hub.sendPeerMessage({
+      senderSessionId: 'sh-a',
+      recipientSessionId: 'sh-c',
+      requestId: 'h409-before-archive',
+      body: 'Queued before archive',
+    });
+    assert.equal(qArch.ok && qArch.dispatchMode === 'queued', true);
+    await h2.hub.handleWorkerArchivedOrRemoved({ teamId: 'team-h409', workerSessionId: 'sh-c' });
+    await settleUntil(
+      () => (h2.deliveredTurns.get('sh-a') ?? []).some((t) => t.clientId === `orca-peer-void:${qArch.message.id}`),
+      'Alice notified on Carol archive',
+    );
+    await h2.finishTurn('sh-a', 'Ack archive notice');
+
+    await h2.hub.setTeamLinks({
+      teamId: 'team-h409',
+      actor: 'user',
+      changes: [{ memberASessionId: 'sh-a', memberBSessionId: 'sh-b', action: 'connect' }],
+    });
+    await h2.makeBusy('sh-b');
+    const qHeadless = await h2.hub.sendPeerMessage({
+      senderSessionId: 'sh-a',
+      recipientSessionId: 'sh-b',
+      requestId: 'h409-headless',
+      body: 'HOST_HEADLESS_RECOVER_ITEM',
+    });
+    assert.equal(qHeadless.ok && qHeadless.dispatchMode === 'queued', true);
+    await awaitAgentInputQueueSnapshotPersistence('sh-b');
+    await h2.closeWithoutDelete();
+
+    const h3 = await openRealHostOrcaEnv({ profileDir, ownerId });
+    const recHeadless = await h3.hub.recoverPeerCollabOnStartup({ teamId: 'team-h409' });
+    assert.equal(recHeadless.enabled, true);
+    assert.equal(recHeadless.restoredSessions.includes('sh-b'), true);
+    assert.equal(recHeadless.resumedSessions.includes('sh-b'), true);
+    await settleUntil(
+      () => (h3.deliveredTurns.get('sh-b') ?? []).some((t) => t.text.includes('HOST_HEADLESS_RECOVER_ITEM')),
+      'Bob received headless recovered peer message',
+    );
+
+    const qHotOff = await h3.hub.sendPeerMessage({
+      senderSessionId: 'sh-a',
+      recipientSessionId: 'sh-b',
+      requestId: 'h409-hotoff',
+      body: 'HOST_HOTOFF_TARGET',
+    });
+    assert.equal(qHotOff.ok && qHotOff.dispatchMode === 'queued', true);
+    const hotOffRes = await h3.hub.handlePeerCollabHotDisabled({ teamId: 'team-h409' });
+    assert.equal(hotOffRes.voidedMessages.some((m) => m.id === qHotOff.message.id), true);
+
+    await withPeerCollabFlag(false, async () => {
+      const txBeforeOff = h3.txLog.length;
+      const offRecover = await h3.hub.recoverPeerCollabOnStartup({ teamId: 'team-h409' });
+      assert.equal(offRecover.enabled, false);
+      const offEval = await h3.hub.evaluateWorkerTurnPeerState({
+        sessionId: 'sh-b',
+        finalText: 'Legacy OFF turn',
+        status: 'done',
+      });
+      assert.equal(offEval.enabled, false);
+      assert.equal(h3.txLog.length, txBeforeOff);
+    });
+    await h3.closeWithoutDelete();
+
+    let failQueuedStampOnce = true;
+    const hq1 = await openRealHostOrcaEnv({
+      onWrapTx: (txArgs) => {
+        if (txArgs.action === 'markVoidNotified' && failQueuedStampOnce) {
+          failQueuedStampOnce = false;
+          throw new Error('HOST_CRASH_BEFORE_QUEUED_VOID_STAMP');
+        }
+      },
+    });
+    const { profileDir: qDir, ownerId: qOwner } = hq1;
+    seedTeam(hq1.rawDb, 'team-h409q', 'lead-h409q', [
+      { workerId: 'whq-a', sessionId: 'shq-a', label: 'AliceQ' },
+      { workerId: 'whq-b', sessionId: 'shq-b', label: 'BobQ' },
+    ]);
+    await hq1.hub.setTeamLinks({
+      teamId: 'team-h409q',
+      actor: 'lead',
+      changes: [{ memberASessionId: 'shq-a', memberBSessionId: 'shq-b', action: 'connect' }],
+    });
+    await hq1.makeBusy('shq-b');
+    const qVoidTarget = await hq1.hub.sendPeerMessage({
+      senderSessionId: 'shq-a',
+      recipientSessionId: 'shq-b',
+      requestId: 'h409q-void-queued',
+      body: 'HOST_VOID_CRASH_QUEUED',
+    });
+    assert.equal(qVoidTarget.ok && qVoidTarget.dispatchMode === 'queued', true);
+    await awaitAgentInputQueueSnapshotPersistence('shq-b');
+    await hq1.makeBusy('shq-a');
+    await hq1.hub.setTeamLinks({
+      teamId: 'team-h409q',
+      actor: 'user',
+      changes: [{ memberASessionId: 'shq-a', memberBSessionId: 'shq-b', action: 'disconnect' }],
+    });
+    assert.equal(hq1.coordinator.hasPendingQueueItem('shq-a', `orca-peer-void:${qVoidTarget.message.id}`), true);
+    await awaitAgentInputQueueSnapshotPersistence('shq-a');
+    const preQRow = hq1.rawDb
+      .prepare(`SELECT delivery_status, void_notified_at FROM orca_team_messages WHERE id = ?`)
+      .get(qVoidTarget.message.id);
+    assert.equal(preQRow.delivery_status, 'voided_disconnected');
+    assert.equal(preQRow.void_notified_at, null);
+    await hq1.closeWithoutDelete();
+
+    const hq2 = await openRealHostOrcaEnv({ profileDir: qDir, ownerId: qOwner });
+    const recQ = await hq2.hub.recoverPeerCollabOnStartup({ teamId: 'team-h409q' });
+    assert.equal(recQ.notifiedVoidMessageIds.includes(qVoidTarget.message.id), true);
+    assert.equal(recQ.resumedSessions.includes('shq-a'), true);
+    await settleUntil(
+      () => (hq2.deliveredTurns.get('shq-a') ?? []).some((t) => t.clientId === `orca-peer-void:${qVoidTarget.message.id}`),
+      'AliceQ drained single queued void notice after restart',
+    );
+    assert.equal(
+      (hq2.deliveredTurns.get('shq-a') ?? []).filter((t) => t.clientId === `orca-peer-void:${qVoidTarget.message.id}`).length,
+      1,
+    );
+    await hq2.closeWithoutDelete();
+  });
+});
+
+test('4.11-N: Host uncertain peer steer isolates without blind resend or premature AutoBridge across turn-end, pause/resume, restart, mismatched and simulated matched late confirm', async () => {
+  await withPeerCollabFlag(true, async () => {
+    let throwUncertainSteer = true;
+    const h1 = await openRealHostOrcaEnv({
+      onSteerToAgent: async () => {
+        if (throwUncertainSteer) {
+          throw new Error('Codex turn/steer did not acknowledge within 15000ms');
+        }
+      },
+    });
+    const { profileDir, ownerId } = h1;
+    seedTeam(h1.rawDb, 'team-h411', 'lead-h411', [
+      { workerId: 'wh-a', sessionId: 'sh-a', label: 'Alice' },
+      { workerId: 'wh-b', sessionId: 'sh-b', label: 'Bob' },
+      { workerId: 'wh-c', sessionId: 'sh-c', label: 'Carol' },
+    ]);
+    await h1.hub.setTeamLinks({
+      teamId: 'team-h411',
+      actor: 'lead',
+      changes: [
+        { memberASessionId: 'sh-a', memberBSessionId: 'sh-b', action: 'connect' },
+        { memberASessionId: 'sh-c', memberBSessionId: 'sh-b', action: 'connect' },
+      ],
+    });
+
+    const aAssign = await h1.team.sendToWorker({
+      callerLeadSessionId: 'lead-h411',
+      targetSessionId: 'sh-a',
+      message: 'Check Bob urgently',
+    });
+    assert.equal(aAssign.ok, true);
+    await settleUntil(() => (h1.deliveredTurns.get('sh-a')?.length ?? 0) === 1, 'Alice got Lead task');
+    const idA = h1.deliveredTurns.get('sh-a').at(-1).clientId;
+    const bAssign = await h1.team.sendToWorker({
+      callerLeadSessionId: 'lead-h411',
+      targetSessionId: 'sh-b',
+      message: 'Bob busy initial work',
+    });
+    assert.equal(bAssign.ok, true);
+    await settleUntil(() => (h1.deliveredTurns.get('sh-b')?.length ?? 0) === 1, 'Bob running real turn');
+
+    const uncSteer = await h1.hub.sendPeerMessage({
+      senderSessionId: 'sh-a',
+      recipientSessionId: 'sh-b',
+      requestId: 'h411-unc-steer',
+      assignmentId: idA,
+      delivery: 'steer',
+      body: 'HOST_URGENT_UNCERTAIN_STEER',
+    });
+    assert.equal(uncSteer.ok, false, JSON.stringify(uncSteer));
+    assert.equal(uncSteer.errorCode, 'DELIVERY_UNKNOWN');
+    const uncMsgId = uncSteer.record.id;
+    assert.equal(h1.coordinator.hasUncertainPeerSteerItem('sh-b', uncMsgId), true);
+    assert.equal(h1.coordinator.isQueuePaused('sh-b'), false);
+
+    const otherMsg = await h1.hub.sendPeerMessage({
+      senderSessionId: 'sh-c',
+      recipientSessionId: 'sh-b',
+      requestId: 'h411-other-c',
+      body: 'HOST_CAROL_NOT_BLOCKED',
+    });
+    assert.equal(otherMsg.ok && otherMsg.dispatchMode === 'queued', true);
+    await awaitAgentInputQueueSnapshotPersistence('sh-b');
+
+    await h1.finishTurn('sh-a', 'Waiting on uncertain steer outcome');
+    assert.equal((h1.deliveredTurns.get('lead-h411') ?? []).length, 0);
+    assert.equal(h1.team.getWorkerPendingLeadAssignments('sh-a').find((a) => a.assignmentId === idA)?.status, 'delivery_unknown');
+
+    h1.maker.getSession('sh-b').emit({ type: 'done', source: 'claude-code' });
+    await settleUntil(
+      () => (h1.deliveredTurns.get('sh-b') ?? []).some((t) => t.text.includes('HOST_CAROL_NOT_BLOCKED')),
+      'Bob drained Carol queued message despite isolated uncertain item',
+    );
+    assert.equal(
+      (h1.deliveredTurns.get('sh-b') ?? []).some((t) => t.text.includes('HOST_URGENT_UNCERTAIN_STEER')),
+      false,
+    );
+    assert.equal(h1.coordinator.hasUncertainPeerSteerItem('sh-b', uncMsgId), true);
+
+    await h1.input.stop('sh-b', { keepQueue: true, pauseQueue: true });
+    await h1.input.resume('sh-b');
+    assert.equal(h1.coordinator.hasUncertainPeerSteerItem('sh-b', uncMsgId), true);
+    await awaitAgentInputQueueSnapshotPersistence('sh-b');
+    await h1.closeWithoutDelete();
+
+    throwUncertainSteer = false;
+    const h2 = await openRealHostOrcaEnv({ profileDir, ownerId });
+    await h2.coordinator.ensureQueueRestored('sh-b');
+    assert.equal(h2.coordinator.hasUncertainPeerSteerItem('sh-b', uncMsgId), true);
+
+    const replay = await h2.hub.sendPeerMessage({
+      senderSessionId: 'sh-a',
+      recipientSessionId: 'sh-b',
+      requestId: 'h411-unc-steer',
+      assignmentId: idA,
+      delivery: 'steer',
+      body: 'HOST_URGENT_UNCERTAIN_STEER',
+    });
+    assert.equal(replay.ok, false);
+    assert.equal(replay.deduplicated, true);
+    assert.equal(replay.errorCode, 'DELIVERY_UNKNOWN');
+    assert.equal((h2.deliveredTurns.get('sh-b') ?? []).length, 0);
+
+    const wrongConfirm = await h2.coordinator.reconcileUncertainPeerSteer('sh-b', {
+      messageUuid: 'wrong-uuid',
+      sessionInstanceId: 'wrong-inst',
+      turnGeneration: 999,
+    });
+    assert.equal(wrongConfirm.applied, false);
+    assert.equal(h2.coordinator.hasUncertainPeerSteerItem('sh-b', uncMsgId), true);
+
+    const uncItem = h2.coordinator.getQueueControlSnapshot('sh-b').pendingQueue.find((it) => it.clientId === uncMsgId);
+    assert.ok(uncItem);
+    const meta = uncItem.orcaPeerDelivery;
+    const matched = await h2.coordinator.reconcileUncertainPeerSteer('sh-b', {
+      clientId: uncMsgId,
+      outcome: 'confirmed',
+      ...(meta?.steerMessageUuid ? { messageUuid: meta.steerMessageUuid } : {}),
+      ...(meta?.steerSessionInstanceId ? { sessionInstanceId: meta.steerSessionInstanceId } : {}),
+      ...(meta?.steerTurnGeneration !== undefined ? { turnGeneration: meta.steerTurnGeneration } : {}),
+    });
+    assert.equal(matched.applied, true, JSON.stringify({ matched, meta }));
+    await settleUntil(() => {
+      const row = h2.rawDb.prepare(`SELECT delivery_status FROM orca_team_messages WHERE id = ?`).get(uncMsgId);
+      return row?.delivery_status === 'accepted';
+    }, 'Simulated matched late confirmation transitioned DB row to accepted');
+    assert.equal(h2.coordinator.hasUncertainPeerSteerItem('sh-b', uncMsgId), false);
+    await h2.closeWithoutDelete();
+  });
+});

@@ -6,6 +6,7 @@ import {
   type ProductTurnFailureOwner,
 } from '../../../desktop/src/main/maker-ipc/productTurnFailureOwner.js';
 import { rebaseRestoredWorkerTerminal, type OrcaTeamService, type WorkerTerminalTurnParams } from '../../../desktop/src/main/maker-ipc/orcaTeamService.js';
+import type { ActiveTurnDeliveredSnapshot } from '../../../desktop/src/main/maker-ipc/orcaTurnAttribution.js';
 import type { OrcaSuppressedTerminal } from '../../../desktop/src/main/maker-ipc/autoResumeBookkeeping.js';
 import { isKnownOrcaWorkerSession } from '../../../desktop/src/main/maker-ipc/orcaManualInterrupt.js';
 import {
@@ -63,7 +64,11 @@ export function createHostProductTurn(deps: {
 
   return {
     listActivity,
-    capture(session: Session, event: AgentEvent): ProductTurnFailureOwner {
+    capture(
+      session: Session,
+      event: AgentEvent,
+      deliveredTurn?: ActiveTurnDeliveredSnapshot | null,
+    ): ProductTurnFailureOwner {
       const owner: OrcaTurnOwner = captureProductTurnFailureOwner(session, event, (event as AgentEvent & { agentMeta?: unknown }).agentMeta);
       const team = deps.getOrcaTeam?.();
       if (team && isKnownOrcaWorkerSession(session.id)) {
@@ -74,6 +79,7 @@ export function createHostProductTurn(deps: {
           finalText: outcome.finalText,
           diagnostic: outcome.diagnostic,
           capture: team.captureWorkerTerminalTurn(session.id, {
+            ...(deliveredTurn !== undefined ? { deliveredTurn } : {}),
             vendorTurnGeneration: event.sessionTurnGeneration ?? session.getTurnGeneration?.(),
             sessionInstanceId: event.sessionInstanceId ?? session.instanceId,
           }),

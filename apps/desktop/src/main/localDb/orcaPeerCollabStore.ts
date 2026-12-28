@@ -178,6 +178,21 @@ export interface OrcaPeerCollabStore {
     adoptedMessages: OrcaTeamMessageRecord[];
     correctionsByAdoptedId: Record<string, OrcaTeamMessageRecord[]>;
   }>;
+  listTeamPeerGraph(params: {
+    teamId: string;
+  }): Promise<{
+    links: OrcaTeamLinkRecord[];
+    messages: OrcaTeamMessageRecord[];
+  }>;
+  listActivePeerCollabTeams(): Promise<string[]>;
+  voidPendingForTeam(params: {
+    teamId: string;
+    reasonCode: string;
+    reasonMessage: string;
+    excludeMessageIds?: string[];
+    confirmedQueuedMessageIds?: string[];
+    now?: number;
+  }): Promise<OrcaTeamMessageRecord[]>;
 }
 
 export function createOrcaPeerCollabStore(
@@ -382,6 +397,36 @@ export function createOrcaPeerCollabStore(
             correctionsByAdoptedId: res.correctionsByAdoptedId ?? {},
           }
         : { report: null, adoptedMessages: [], correctionsByAdoptedId: {} };
+    },
+    listTeamPeerGraph: async (params) => {
+      const res = await runTx({
+        action: 'listTeamPeerGraph',
+        teamId: params.teamId,
+      });
+      return res.ok
+        ? {
+            links: res.links ?? [],
+            messages: res.messages ?? [],
+          }
+        : { links: [], messages: [] };
+    },
+    listActivePeerCollabTeams: async () => {
+      const res = await runTx({ action: 'listActivePeerCollabTeams' });
+      return res.ok && res.teamIds ? res.teamIds : [];
+    },
+    voidPendingForTeam: async (params) => {
+      const res = await runTx({
+        action: 'voidPendingForTeam',
+        teamId: params.teamId,
+        reasonCode: params.reasonCode,
+        reasonMessage: params.reasonMessage,
+        ...(params.excludeMessageIds?.length ? { excludeMessageIds: params.excludeMessageIds } : {}),
+        ...(params.confirmedQueuedMessageIds?.length
+          ? { confirmedQueuedMessageIds: params.confirmedQueuedMessageIds }
+          : {}),
+        now: params.now ?? Date.now(),
+      });
+      return res.ok && res.voidedMessages ? res.voidedMessages : [];
     },
   };
 }

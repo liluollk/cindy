@@ -216,6 +216,22 @@ export type OrcaPeerCollabTxArgs =
       action: 'getLeadReportByReportId';
       teamId: string;
       reportId: string;
+    }
+  | {
+      action: 'listTeamPeerGraph';
+      teamId: string;
+    }
+  | {
+      action: 'listActivePeerCollabTeams';
+    }
+  | {
+      action: 'voidPendingForTeam';
+      teamId: string;
+      reasonCode: string;
+      reasonMessage: string;
+      excludeMessageIds?: string[];
+      confirmedQueuedMessageIds?: string[];
+      now: number;
     };
 
 export type OrcaPeerCollabTxResult =
@@ -242,6 +258,7 @@ export type OrcaPeerCollabTxResult =
       messages?: OrcaTeamMessageRecord[];
       adoptedMessages?: OrcaTeamMessageRecord[];
       correctionsByAdoptedId?: Record<string, OrcaTeamMessageRecord[]>;
+      teamIds?: string[];
     }
   | {
       ok: false;
@@ -1591,6 +1608,72 @@ export function runOrcaPeerCollabTransaction(
       adoptedMessages,
       correctionsByAdoptedId,
     };
+  }
+
+  if (args.action === 'listTeamPeerGraph') {
+    const linkRows = db
+      .prepare(
+        `SELECT * FROM orca_team_links WHERE team_id = ? ORDER BY created_at ASC, rowid ASC`,
+      )
+      .all(args.teamId) as Record<string, unknown>[];
+    const messageRows = db
+      .prepare(
+        `SELECT * FROM orca_team_messages WHERE team_id = ? ORDER BY created_at ASC, rowid ASC`,
+      )
+      .all(args.teamId) as Record<string, unknown>[];
+    return {
+      ok: true,
+      links: linkRows.map(toLinkRecord),
+      messages: messageRows.map(toMessageRecord),
+    };
+  }
+
+  if (args.action === 'listActivePeerCollabTeams') {
+    const rows = db
+      .prepare(
+        `SELECT DISTINCT t.id AS team_id
+         FROM orca_teams t
+         WHERE t.status = 'active'
+           AND (
+             EXISTS (SELECT 1 FROM orca_team_links l WHERE l.team_id = t.id)
+             OR EXISTS (SELECT 1 FROM orca_team_messages m WHERE m.team_id = t.id)
+           )
+         ORDER BY t.created_at ASC, t.rowid ASC`,
+      )
+      .all() as Array<{ team_id: string }>;
+    return {
+      ok: true,
+      teamIds: rows.map((row) => String(row.team_id)),
+    };
+  }
+
+  if (args.action === 'voidPendingForTeam') {
+    return runImmediate(() => {
+      const excluded = new Set(normalizeIdList(args.excludeMessageIds));
+      const confirmedQueued = new Set(normalizeIdList(args.confirmedQueuedMessageIds));
+      const plainQueuedCache = new Map<string, Set<string>>();
+      const pendingRows = db
+        .prepare(
+          `SELECT * FROM orca_team_messages
+           WHERE team_id = ? AND channel_kind = 'peer'
+             AND delivery_status IN ('pending', 'queued')`,
+        )
+        .all(args.teamId) as Record<string, unknown>[];
+      const voidedMessages: OrcaTeamMessageRecord[] = [];
+      for (const row of pendingRows) {
+        const voided = settleDisconnectOrArchiveRow(row, {
+          excluded,
+          confirmedQueued,
+          plainQueuedCache,
+          reasonCode: args.reasonCode,
+          reasonMessage: args.reasonMessage,
+          bumpRevision: true,
+          now: args.now,
+        });
+        if (voided) voidedMessages.push(voided);
+      }
+      return { ok: true, voidedMessages };
+    });
   }
 
   throw new Error('Unknown orcaPeerCollab transaction action');

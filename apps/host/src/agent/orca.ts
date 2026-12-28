@@ -599,6 +599,22 @@ export function createHostOrca(ports: HostOrcaPorts) {
           context: `peer_message/${params.senderSessionId}/${params.targetSessionId}`,
         },
       }),
+    dispatchHostNotice: (params) =>
+      dispatch({
+        targetSessionId: params.targetSessionId,
+        rawContent: params.rawContent,
+        initialTaskClientId: params.clientId,
+        source: params.targetRole === 'lead' ? 'worker' : 'lead',
+        senderLabel: params.senderLabel,
+        ...(params.senderSessionId ? { senderSessionId: params.senderSessionId } : {}),
+        followUpEvent: { agentText: params.agentText },
+        meta: {
+          source: 'host-orca/peer-collab-notice',
+          context: params.context,
+        },
+      }),
+    isSessionWorking: (sessionId) => ports.input.isTurnRunning(sessionId) || coordinator().getProjection(sessionId).turnInProgress,
+    resumeWorkerQueueForRecovery: (sessionId) => coordinator().resumeRestoredQueueForStartup(sessionId),
     awaitQueuePersistence: awaitAgentInputQueueSnapshotPersistence,
   });
   const team = createOrcaTeamService(remoteWorkers.wrapTeamDeps({
@@ -671,6 +687,7 @@ export function createHostOrca(ports: HostOrcaPorts) {
     getWorkerQueuePaused: id => coordinator().isQueuePaused(id),
     getActiveInputClientId: (id, vendorGeneration) => coordinator().getActiveInputClientId(id, vendorGeneration),
     getActiveTurnDeliveredInputs: (id, opts) => coordinator().getActiveTurnDeliveredInputs(id, opts),
+    getPeerCollabHub: () => peerCollabHub,
     async sendAutoBridgeToLead(id, message, workerId, _report, reportClientId, sourceMessageClientId) {
       const result = await dispatch({ targetSessionId: id, rawContent: message, workerId, reportClientId,
         ...(sourceMessageClientId ? { senderMessageClientId: sourceMessageClientId } : {}),
