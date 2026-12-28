@@ -1353,10 +1353,31 @@ test('4.09-N: Host crash before void_notified_at delivers void notice strictly o
       () => (h2.deliveredTurns.get('sh-a') ?? []).some((t) => t.text.includes('SHA-256 or SHA-512')),
       'Alice received clarification question',
     );
+    await settleUntil(
+      () => (h2.deliveredTurns.get('lead-h409') ?? []).some((t) => t.clientId.startsWith('orca-ab:')),
+      'Lead received unrelated placeholder Lead assignment AutoBridge without pure-peer block',
+    );
+    assert.equal(
+      h2.team.getWorkerPendingLeadAssignments('sh-a').every((a) => a.status === 'settled'),
+      true,
+    );
     await h2.finishTurn('sh-a', 'Ended without answering Carol');
+    await settleUntil(
+      () =>
+        (h2.deliveredTurns.get('lead-h409') ?? []).some((t) => t.clientId.startsWith('orca-peer-mutual:'))
+        || h2.coordinator.hasQueuedItemWhere('lead-h409', (it) => it.clientId.startsWith('orca-peer-mutual:')),
+      'Mutual-wait escalation notice queued or delivered to Lead',
+    );
+    if (h2.maker.getSession('lead-h409')?.isTurnRunning()) {
+      await h2.finishTurn('lead-h409', 'Ack unrelated placeholder AutoBridge');
+    }
     await settleUntil(
       () => (h2.deliveredTurns.get('lead-h409') ?? []).some((t) => t.clientId.startsWith('orca-peer-mutual:')),
       'Lead received mutual-wait escalation notice',
+    );
+    assert.equal(
+      (h2.deliveredTurns.get('lead-h409') ?? []).filter((t) => t.clientId.startsWith('orca-peer-mutual:')).length,
+      1,
     );
     await h2.finishTurn('lead-h409', 'Ack mutual wait');
     if (h2.maker.getSession('sh-a')?.isTurnRunning()) await h2.finishTurn('sh-a', 'Ack mutual');
@@ -2614,5 +2635,681 @@ test('Host queued notice toolsDisabled, 4.11 same-process unlock vs Lead-report 
       .get()?.cnt;
     assert.equal(remainingUnnotified, 0);
     await h.closeWithoutDelete();
+  });
+});
+
+test('4.02-N r2: Host unified Lead attribution survives peer notice/correction/request and user steer (before & after ask), restart, pure-peer non-blocking, true multi-assignment, and incomplete provenance', async () => {
+  await withPeerCollabFlag(true, async () => {
+    const scenarios = ['control', 'notice', 'correction', 'request', 'user'];
+    const orders = ['before', 'after'];
+    for (const kind of scenarios) {
+      for (const order of orders) {
+        if (kind === 'control' && order === 'after') continue;
+        const h = await openRealHostOrcaEnv();
+        seedTeam(h.rawDb, 'team-h402r2', 'lead-h402r2', [
+          { workerId: 'wh2-m', sessionId: 'sh2-m', label: 'Main' },
+          { workerId: 'wh2-p', sessionId: 'sh2-p', label: 'Peer' },
+          { workerId: 'wh2-x', sessionId: 'sh2-x', label: 'Other' },
+        ]);
+        await h.hub.setTeamLinks({
+          teamId: 'team-h402r2',
+          actor: 'lead',
+          changes: [
+            { memberASessionId: 'sh2-m', memberBSessionId: 'sh2-p', action: 'connect' },
+            { memberASessionId: 'sh2-m', memberBSessionId: 'sh2-x', action: 'connect' },
+          ],
+        });
+        const assigned = await h.team.sendToWorker({
+          callerLeadSessionId: 'lead-h402r2',
+          targetSessionId: 'sh2-m',
+          message: `HOST_TASK_${kind}_${order}`,
+        });
+        assert.equal(assigned.ok, true);
+        await settleUntil(() => (h.deliveredTurns.get('sh2-m')?.length ?? 0) === 1, 'Main got task');
+        const idA = h.deliveredTurns.get('sh2-m').at(-1).clientId;
+
+        const injectSteer = async () => {
+          if (kind === 'notice') {
+            const n = await h.hub.sendPeerMessage({
+              senderSessionId: 'sh2-x',
+              recipientSessionId: 'sh2-m',
+              requestId: `h402r2-n-${order}`,
+              messageKind: 'notice',
+              expectsReply: false,
+              delivery: 'steer',
+              body: 'HOST_FYI_NOTICE',
+            });
+            assert.equal(n.ok, true);
+          } else if (kind === 'correction') {
+            const base = await h.hub.sendPeerMessage({
+              senderSessionId: 'sh2-x',
+              recipientSessionId: 'sh2-m',
+              requestId: `h402r2-c0-${order}`,
+              messageKind: 'notice',
+              expectsReply: false,
+              delivery: 'steer',
+              body: 'HOST_OLD_FACT',
+            });
+            assert.equal(base.ok, true);
+            const corr = await h.hub.sendPeerMessage({
+              senderSessionId: 'sh2-x',
+              recipientSessionId: 'sh2-m',
+              requestId: `h402r2-c1-${order}`,
+              messageKind: 'correction',
+              correctsMessageId: base.message.id,
+              expectsReply: false,
+              delivery: 'steer',
+              body: 'HOST_NEW_FACT',
+            });
+            assert.equal(corr.ok, true);
+          } else if (kind === 'request') {
+            const req = await h.hub.sendPeerMessage({
+              senderSessionId: 'sh2-x',
+              recipientSessionId: 'sh2-m',
+              requestId: `h402r2-q-${order}`,
+              messageKind: 'request',
+              expectsReply: true,
+              delivery: 'steer',
+              body: 'HOST_OTHER_PEER_QUESTION',
+            });
+            assert.equal(req.ok, true);
+          } else if (kind === 'user') {
+            const steerClientId = `h402r2-user-${order}`;
+            const st = await h.input.steer('sh2-m', {
+              text: 'Host user steer clarification',
+              clientId: steerClientId,
+            });
+            assert.equal(st, true);
+            const activeInputs = h.coordinator.getActiveTurnDeliveredInputs('sh2-m');
+            assert.equal(
+              activeInputs?.inputs.some((i) => i.clientId === steerClientId && i.sourceKind === 'user'),
+              true,
+            );
+          }
+        };
+
+        let qId = '';
+        if (order === 'before') {
+          await injectSteer();
+          const q = await h.hub.sendPeerMessage({
+            senderSessionId: 'sh2-m',
+            recipientSessionId: 'sh2-p',
+            requestId: `h402r2-ask-${kind}-${order}`,
+            body: 'HOST_NEED_PEER_FACT',
+          });
+          assert.equal(q.ok, true);
+          qId = q.message.id;
+        } else {
+          const q = await h.hub.sendPeerMessage({
+            senderSessionId: 'sh2-m',
+            recipientSessionId: 'sh2-p',
+            requestId: `h402r2-ask-${kind}-${order}`,
+            body: 'HOST_NEED_PEER_FACT',
+          });
+          assert.equal(q.ok, true);
+          qId = q.message.id;
+          await injectSteer();
+        }
+        await settleUntil(() => (h.deliveredTurns.get('sh2-p')?.length ?? 0) === 1, 'Peer got ask');
+        const persistedAttr = h.rawDb.prepare(`SELECT assignment_id FROM orca_team_messages WHERE id = ?`).get(qId)?.assignment_id;
+        assert.equal(persistedAttr, idA);
+
+        await h.finishTurn('sh2-m', 'HOST_WAITING_ON_PEER');
+        assert.equal(h.team.getWorkerPendingLeadAssignments('sh2-m').find((a) => a.assignmentId === idA)?.status, 'waiting_peer');
+        assert.equal((h.deliveredTurns.get('lead-h402r2') ?? []).length, 0);
+
+        if (kind === 'request') {
+          assert.equal((h.deliveredTurns.get('sh2-x') ?? []).length, 0);
+        }
+
+        const ans = await h.hub.sendPeerMessage({
+          senderSessionId: 'sh2-p',
+          recipientSessionId: 'sh2-m',
+          requestId: `h402r2-ans-${kind}-${order}`,
+          messageKind: 'reply',
+          expectsReply: false,
+          replyToMessageIds: [qId],
+          body: 'HOST_PEER_FACT_42',
+        });
+        assert.equal(ans.ok, true);
+        await h.finishTurn('sh2-p', 'replied');
+        await settleUntil(() => (h.deliveredTurns.get('sh2-m')?.length ?? 0) === 2, `Main resumed for ${kind}/${order}`);
+        await h.finishTurn('sh2-m', `HOST_FINAL_${kind}_${order}`);
+        await settleUntil(
+          () => (h.deliveredTurns.get('lead-h402r2') ?? []).some((t) => t.text.includes(`HOST_FINAL_${kind}_${order}`)),
+          `Lead got final for ${kind}/${order}`,
+        );
+        if (kind === 'request') {
+          await settleUntil(
+            () => (h.deliveredTurns.get('sh2-x') ?? []).some((t) => t.clientId.startsWith('orca-peer-noreply:')),
+            'Other peer received mixed-turn missing-reply notice after downstream wait resolved',
+          );
+          const xTurns = h.deliveredTurns.get('sh2-x') ?? [];
+          assert.equal(
+            xTurns.some((t) => t.text.includes('HOST_WAITING_ON_PEER') || t.text.includes(`HOST_FINAL_${kind}_${order}`)),
+            false,
+          );
+          assert.equal(xTurns.filter((t) => t.clientId.startsWith('orca-peer-noreply:')).length, 1);
+          assert.equal(xTurns[0].text.includes('includes_final_text: false'), true);
+        }
+        assert.equal(h.team.getWorkerPendingLeadAssignments('sh2-m').find((a) => a.assignmentId === idA)?.status, 'settled');
+        assert.equal(h.team.hasPendingWorkerReport('sh2-m'), false);
+        assert.equal(
+          (h.deliveredTurns.get('lead-h402r2') ?? []).filter((t) => t.text.includes(`HOST_FINAL_${kind}_${order}`)).length,
+          1,
+        );
+        await h.closeWithoutDelete();
+      }
+    }
+
+    const hR1 = await openRealHostOrcaEnv();
+    const { profileDir, ownerId } = hR1;
+    seedTeam(hR1.rawDb, 'team-h402r2-rst', 'lead-h402r2-rst', [
+      { workerId: 'wh2r-m', sessionId: 'sh2r-m', label: 'Main' },
+      { workerId: 'wh2r-p', sessionId: 'sh2r-p', label: 'Peer' },
+      { workerId: 'wh2r-x', sessionId: 'sh2r-x', label: 'Other' },
+    ]);
+    await hR1.hub.setTeamLinks({
+      teamId: 'team-h402r2-rst',
+      actor: 'lead',
+      changes: [
+        { memberASessionId: 'sh2r-m', memberBSessionId: 'sh2r-p', action: 'connect' },
+        { memberASessionId: 'sh2r-m', memberBSessionId: 'sh2r-x', action: 'connect' },
+      ],
+    });
+    await hR1.team.sendToWorker({ callerLeadSessionId: 'lead-h402r2-rst', targetSessionId: 'sh2r-m', message: 'HOST_TASK_RST' });
+    await settleUntil(() => (hR1.deliveredTurns.get('sh2r-m')?.length ?? 0) === 1, 'Main got rst task');
+    const idRst = hR1.deliveredTurns.get('sh2r-m').at(-1).clientId;
+    await hR1.hub.sendPeerMessage({
+      senderSessionId: 'sh2r-x',
+      recipientSessionId: 'sh2r-m',
+      requestId: 'h402r2-rst-n',
+      messageKind: 'notice',
+      expectsReply: false,
+      delivery: 'steer',
+      body: 'HOST_FYI_BEFORE_RESTART',
+    });
+    const qRst = await hR1.hub.sendPeerMessage({
+      senderSessionId: 'sh2r-m',
+      recipientSessionId: 'sh2r-p',
+      requestId: 'h402r2-rst-q',
+      body: 'HOST_Q_BEFORE_RESTART',
+    });
+    assert.equal(qRst.ok, true);
+    assert.equal(qRst.message.assignmentId, idRst);
+    await hR1.finishTurn('sh2r-m', 'HOST_WAITING_RST');
+    await hR1.closeWithoutDelete();
+
+    const hR2 = await openRealHostOrcaEnv({ profileDir, ownerId });
+    await hR2.hub.sendPeerMessage({
+      senderSessionId: 'sh2r-p',
+      recipientSessionId: 'sh2r-m',
+      requestId: 'h402r2-rst-a',
+      messageKind: 'reply',
+      expectsReply: false,
+      replyToMessageIds: [qRst.message.id],
+      body: 'HOST_ANS_AFTER_RESTART',
+    });
+    await settleUntil(() => (hR2.deliveredTurns.get('sh2r-m')?.length ?? 0) === 1, 'Main resumed after restart');
+    await hR2.finishTurn('sh2r-m', 'HOST_FINAL_AFTER_NOTICE_RESTART');
+    await settleUntil(
+      () => (hR2.deliveredTurns.get('lead-h402r2-rst') ?? []).some((t) => t.text.includes('HOST_FINAL_AFTER_NOTICE_RESTART')),
+      'Lead got final after notice+restart',
+    );
+    assert.equal(
+      (hR2.deliveredTurns.get('lead-h402r2-rst') ?? []).filter((t) => t.text.includes('HOST_FINAL_AFTER_NOTICE_RESTART')).length,
+      1,
+    );
+    await hR2.closeWithoutDelete();
+
+    const hUnr = await openRealHostOrcaEnv();
+    seedTeam(hUnr.rawDb, 'team-h402r2-unr', 'lead-h402r2-unr', [
+      { workerId: 'wh2u-m', sessionId: 'sh2u-m', label: 'Main' },
+      { workerId: 'wh2u-p', sessionId: 'sh2u-p', label: 'Peer' },
+      { workerId: 'wh2u-x', sessionId: 'sh2u-x', label: 'Other' },
+    ]);
+    await hUnr.hub.setTeamLinks({
+      teamId: 'team-h402r2-unr',
+      actor: 'lead',
+      changes: [
+        { memberASessionId: 'sh2u-m', memberBSessionId: 'sh2u-p', action: 'connect' },
+        { memberASessionId: 'sh2u-m', memberBSessionId: 'sh2u-x', action: 'connect' },
+      ],
+    });
+    await hUnr.hub.sendPeerMessage({
+      senderSessionId: 'sh2u-x',
+      recipientSessionId: 'sh2u-m',
+      requestId: 'h402r2-unr-x',
+      messageKind: 'request',
+      expectsReply: true,
+      body: 'HOST_PURE_PEER_ASK',
+    });
+    await settleUntil(() => (hUnr.deliveredTurns.get('sh2u-m')?.length ?? 0) === 1, 'Main got pure peer ask');
+    const qPure = await hUnr.hub.sendPeerMessage({
+      senderSessionId: 'sh2u-m',
+      recipientSessionId: 'sh2u-p',
+      requestId: 'h402r2-unr-p',
+      body: 'HOST_PURE_PEER_SUBASK',
+    });
+    assert.equal(qPure.ok, true);
+    assert.equal(qPure.message.assignmentId, null);
+    await hUnr.finishTurn('sh2u-m', 'HOST_WAITING_PURE_PEER');
+
+    await hUnr.team.sendToWorker({ callerLeadSessionId: 'lead-h402r2-unr', targetSessionId: 'sh2u-m', message: 'HOST_UNRELATED_B' });
+    await settleUntil(() => (hUnr.deliveredTurns.get('sh2u-m')?.length ?? 0) === 2, 'Main got unrelated B');
+    const idB = hUnr.deliveredTurns.get('sh2u-m').at(-1).clientId;
+    await hUnr.finishTurn('sh2u-m', 'HOST_FINAL_UNRELATED_B');
+    await settleUntil(
+      () => (hUnr.deliveredTurns.get('lead-h402r2-unr') ?? []).some((t) => t.text.includes('HOST_FINAL_UNRELATED_B')),
+      'Lead got unrelated B immediately',
+    );
+    assert.equal(hUnr.team.getWorkerPendingLeadAssignments('sh2u-m').find((a) => a.assignmentId === idB)?.status, 'settled');
+    assert.equal(hUnr.team.hasPendingWorkerReport('sh2u-m'), false);
+    await hUnr.closeWithoutDelete();
+
+    const hMulti = await openRealHostOrcaEnv();
+    seedTeam(hMulti.rawDb, 'team-h402r2-m', 'lead-h402r2-m', [
+      { workerId: 'wh2m-m', sessionId: 'sh2m-m', label: 'Main' },
+      { workerId: 'wh2m-p', sessionId: 'sh2m-p', label: 'Peer' },
+      { workerId: 'wh2m-x', sessionId: 'sh2m-x', label: 'Other' },
+    ]);
+    await hMulti.hub.setTeamLinks({
+      teamId: 'team-h402r2-m',
+      actor: 'lead',
+      changes: [
+        { memberASessionId: 'sh2m-m', memberBSessionId: 'sh2m-p', action: 'connect' },
+        { memberASessionId: 'sh2m-m', memberBSessionId: 'sh2m-x', action: 'connect' },
+      ],
+    });
+    await hMulti.team.sendToWorker({ callerLeadSessionId: 'lead-h402r2-m', targetSessionId: 'sh2m-m', message: 'HOST_MULTI_A' });
+    await settleUntil(() => (hMulti.deliveredTurns.get('sh2m-m')?.length ?? 0) === 1, 'Main got MULTI_A');
+    const qa = await hMulti.hub.sendPeerMessage({ senderSessionId: 'sh2m-m', recipientSessionId: 'sh2m-p', requestId: 'h402r2-ma', body: 'QA' });
+    assert.equal(qa.ok, true);
+    await hMulti.finishTurn('sh2m-m', 'HOST_WAIT_A');
+    await hMulti.team.sendToWorker({ callerLeadSessionId: 'lead-h402r2-m', targetSessionId: 'sh2m-m', message: 'HOST_MULTI_B' });
+    await settleUntil(() => (hMulti.deliveredTurns.get('sh2m-m')?.length ?? 0) === 2, 'Main got MULTI_B');
+    await hMulti.hub.sendPeerMessage({
+      senderSessionId: 'sh2m-p',
+      recipientSessionId: 'sh2m-m',
+      requestId: 'h402r2-ansa',
+      messageKind: 'reply',
+      expectsReply: false,
+      delivery: 'steer',
+      replyToMessageIds: [qa.message.id],
+      body: 'HOST_ANS_A',
+    });
+    await hMulti.hub.sendPeerMessage({
+      senderSessionId: 'sh2m-x',
+      recipientSessionId: 'sh2m-m',
+      requestId: 'h402r2-mn',
+      messageKind: 'notice',
+      expectsReply: false,
+      delivery: 'steer',
+      body: 'HOST_MULTI_FYI',
+    });
+    const qAmbig = await hMulti.hub.sendPeerMessage({ senderSessionId: 'sh2m-m', recipientSessionId: 'sh2m-p', requestId: 'h402r2-ambig', body: 'HOST_Q_AMBIG' });
+    assert.equal(qAmbig.ok, true);
+    assert.equal(qAmbig.message.assignmentId, null);
+    await hMulti.finishTurn('sh2m-m', 'HOST_SHARED_WAITING_TEXT');
+    await settleUntil(() => (hMulti.deliveredTurns.get('lead-h402r2-m')?.length ?? 0) === 1, 'Lead got conservative reminder');
+    assert.equal(hMulti.deliveredTurns.get('lead-h402r2-m')[0].text.includes('reminder'), true);
+    assert.equal(hMulti.deliveredTurns.get('lead-h402r2-m')[0].text.includes('HOST_SHARED_WAITING_TEXT'), false);
+    assert.equal(hMulti.team.getWorkerPendingLeadAssignments('sh2m-m').every((a) => a.status === 'reminded'), true);
+    await hMulti.closeWithoutDelete();
+
+    const hInc = await openRealHostOrcaEnv();
+    seedTeam(hInc.rawDb, 'team-h402r2-inc', 'lead-h402r2-inc', [
+      { workerId: 'wh2i-m', sessionId: 'sh2i-m', label: 'Main' },
+      { workerId: 'wh2i-p', sessionId: 'sh2i-p', label: 'Peer' },
+    ]);
+    await hInc.hub.setTeamLinks({
+      teamId: 'team-h402r2-inc',
+      actor: 'lead',
+      changes: [{ memberASessionId: 'sh2i-m', memberBSessionId: 'sh2i-p', action: 'connect' }],
+    });
+    await hInc.team.sendToWorker({ callerLeadSessionId: 'lead-h402r2-inc', targetSessionId: 'sh2i-m', message: 'HOST_INC_A' });
+    await settleUntil(() => (hInc.deliveredTurns.get('sh2i-m')?.length ?? 0) === 1, 'Main got INC_A');
+    const idInc = hInc.deliveredTurns.get('sh2i-m').at(-1).clientId;
+    const origGetInputs = hInc.coordinator.getActiveTurnDeliveredInputs.bind(hInc.coordinator);
+    hInc.coordinator.getActiveTurnDeliveredInputs = (sid, opts) => {
+      const snap = origGetInputs(sid, opts);
+      if (sid === 'sh2i-m' && snap) {
+        return { ...snap, provenanceComplete: false };
+      }
+      return snap;
+    };
+    const qInc = await hInc.hub.sendPeerMessage({ senderSessionId: 'sh2i-m', recipientSessionId: 'sh2i-p', requestId: 'h402r2-inc-q', body: 'HOST_Q_INC' });
+    assert.equal(qInc.ok, true);
+    assert.equal(qInc.message.assignmentId, null);
+    await hInc.finishTurn('sh2i-m', 'HOST_STILL_WAITING_INCOMPLETE');
+    await settleUntil(() => (hInc.deliveredTurns.get('lead-h402r2-inc')?.length ?? 0) === 1, 'Lead got incomplete-provenance reminder');
+    assert.equal(hInc.deliveredTurns.get('lead-h402r2-inc')[0].text.includes('reminder'), true);
+    assert.equal(hInc.deliveredTurns.get('lead-h402r2-inc')[0].text.includes('HOST_STILL_WAITING_INCOMPLETE'), false);
+    assert.equal(hInc.team.getWorkerPendingLeadAssignments('sh2i-m').find((a) => a.assignmentId === idInc)?.status, 'reminded');
+    await hInc.closeWithoutDelete();
+  });
+});
+
+test('4.05-N r2: Host explicit report after peer wait settles resumed A without settling queued/held B across direct, queued, unknown, rejected, restart, late, and multi-assignment', async () => {
+  await withPeerCollabFlag(true, async () => {
+    for (const waited of [true, false]) {
+      const h = await openRealHostOrcaEnv();
+      seedTeam(h.rawDb, 'team-h405r2', 'lead-h405r2', [
+        { workerId: 'wh5-m', sessionId: 'sh5-m', label: 'Main' },
+        { workerId: 'wh5-p', sessionId: 'sh5-p', label: 'Peer' },
+      ]);
+      await h.hub.setTeamLinks({
+        teamId: 'team-h405r2',
+        actor: 'lead',
+        changes: [{ memberASessionId: 'sh5-m', memberBSessionId: 'sh5-p', action: 'connect' }],
+      });
+      await h.team.sendToWorker({ callerLeadSessionId: 'lead-h405r2', targetSessionId: 'sh5-m', message: 'HOST_TASK_A' });
+      await settleUntil(() => (h.deliveredTurns.get('sh5-m')?.length ?? 0) === 1, 'Main got A');
+      const idA = h.deliveredTurns.get('sh5-m').at(-1).clientId;
+      if (waited) {
+        const q = await h.hub.sendPeerMessage({ senderSessionId: 'sh5-m', recipientSessionId: 'sh5-p', requestId: 'h405r2-q', body: 'Q' });
+        assert.equal(q.ok, true);
+        await settleUntil(() => (h.deliveredTurns.get('sh5-p')?.length ?? 0) === 1, 'Peer got Q');
+        await h.finishTurn('sh5-m', 'HOST_WAITING_A');
+        await h.hub.sendPeerMessage({
+          senderSessionId: 'sh5-p',
+          recipientSessionId: 'sh5-m',
+          requestId: 'h405r2-a',
+          messageKind: 'reply',
+          expectsReply: false,
+          replyToMessageIds: [q.message.id],
+          body: 'ANS',
+        });
+        await h.finishTurn('sh5-p', 'replied');
+        await settleUntil(() => (h.deliveredTurns.get('sh5-m')?.length ?? 0) === 2, 'Main resumed A');
+      }
+      const sendB = await h.team.sendToWorker({ callerLeadSessionId: 'lead-h405r2', targetSessionId: 'sh5-m', message: 'HOST_TASK_B' });
+      assert.equal(sendB.ok, true);
+      const idB = h.coordinator.getQueueControlSnapshot('sh5-m').pendingQueue[0]?.clientId;
+      assert.ok(idB);
+      h.coordinator.hold('sh5-m', idB);
+
+      const expRes = await h.explicitReportToLead({
+        workerSessionId: 'sh5-m',
+        workerId: 'wh5-m',
+        leadSessionId: 'lead-h405r2',
+        message: 'HOST_EXPLICIT_FINAL_A',
+      });
+      assert.equal(expRes.ok, true);
+      assert.equal(h.team.getWorkerPendingLeadAssignments('sh5-m').find((a) => a.assignmentId === idA)?.status, 'settled');
+      assert.equal(h.team.getWorkerPendingLeadAssignments('sh5-m').find((a) => a.assignmentId === idB)?.status, 'active');
+
+      await h.finishTurn('sh5-m', 'HOST_AUTO_SHOULD_NOT_SEND_A');
+      await settleUntil(
+        () => (h.deliveredTurns.get('lead-h405r2') ?? []).some((t) => t.text.includes('HOST_EXPLICIT_FINAL_A')),
+        'Lead got explicit A',
+      );
+      assert.equal(h.coordinator.getQueueControlSnapshot('sh5-m').pendingQueue.some((i) => i.clientId === idB && i.held === true), true);
+      assert.equal(h.team.getWorkerPendingLeadAssignments('sh5-m').find((a) => a.assignmentId === idB)?.status, 'active');
+      assert.equal(h.coordinator.getQueueControlSnapshot('lead-h405r2').pendingQueue.length, 0);
+      assert.equal((h.deliveredTurns.get('lead-h405r2') ?? []).length, 1);
+      await h.finishTurn('lead-h405r2', 'Ack A');
+      assert.equal(h.team.getWorkerPendingLeadAssignments('sh5-m').find((a) => a.assignmentId === idB)?.status, 'active');
+      assert.equal(h.team.hasPendingWorkerReport('sh5-m'), true);
+      await h.closeWithoutDelete();
+    }
+
+    const hQueued = await openRealHostOrcaEnv();
+    seedTeam(hQueued.rawDb, 'team-h405r2-q', 'lead-h405r2-q', [
+      { workerId: 'wh5q-m', sessionId: 'sh5q-m', label: 'Main' },
+      { workerId: 'wh5q-p', sessionId: 'sh5q-p', label: 'Peer' },
+    ]);
+    await hQueued.hub.setTeamLinks({
+      teamId: 'team-h405r2-q',
+      actor: 'lead',
+      changes: [{ memberASessionId: 'sh5q-m', memberBSessionId: 'sh5q-p', action: 'connect' }],
+    });
+    await hQueued.team.sendToWorker({ callerLeadSessionId: 'lead-h405r2-q', targetSessionId: 'sh5q-m', message: 'HOST_TASK_AQ' });
+    await settleUntil(() => (hQueued.deliveredTurns.get('sh5q-m')?.length ?? 0) === 1, 'Main got AQ');
+    const idAQ = hQueued.deliveredTurns.get('sh5q-m').at(-1).clientId;
+    const qAQ = await hQueued.hub.sendPeerMessage({ senderSessionId: 'sh5q-m', recipientSessionId: 'sh5q-p', requestId: 'h405r2-qq', body: 'QQ' });
+    assert.equal(qAQ.ok, true);
+    await settleUntil(() => (hQueued.deliveredTurns.get('sh5q-p')?.length ?? 0) === 1, 'Peer got QQ');
+    await hQueued.finishTurn('sh5q-m', 'WAIT_AQ');
+    await hQueued.hub.sendPeerMessage({
+      senderSessionId: 'sh5q-p',
+      recipientSessionId: 'sh5q-m',
+      requestId: 'h405r2-qa',
+      messageKind: 'reply',
+      expectsReply: false,
+      replyToMessageIds: [qAQ.message.id],
+      body: 'ANS_Q',
+    });
+    await hQueued.finishTurn('sh5q-p', 'replied');
+    await settleUntil(() => (hQueued.deliveredTurns.get('sh5q-m')?.length ?? 0) === 2, 'Main resumed AQ');
+    await hQueued.explicitReportToLead({
+      workerSessionId: 'sh5q-p',
+      workerId: 'wh5q-p',
+      leadSessionId: 'lead-h405r2-q',
+      message: 'BUSY_LEAD_OCCUPIER',
+    });
+    await settleUntil(() => hQueued.maker.getSession('lead-h405r2-q')?.isTurnRunning() === true, 'Lead running busy turn');
+    const queuedExp = await hQueued.explicitReportToLead({
+      workerSessionId: 'sh5q-m',
+      workerId: 'wh5q-m',
+      leadSessionId: 'lead-h405r2-q',
+      message: 'HOST_QUEUED_EXPLICIT_A',
+    });
+    assert.equal(queuedExp.ok && queuedExp.mode === 'queued', true);
+    await hQueued.finishTurn('sh5q-m', 'HOST_NO_DUP_AUTO_AFTER_QUEUED');
+    assert.equal(hQueued.team.getWorkerPendingLeadAssignments('sh5q-m').find((a) => a.assignmentId === idAQ)?.status, 'settled');
+    await hQueued.finishTurn('lead-h405r2-q', 'Done busy occupier');
+    await settleUntil(
+      () => (hQueued.deliveredTurns.get('lead-h405r2-q') ?? []).some((t) => t.text.includes('HOST_QUEUED_EXPLICIT_A')),
+      'Lead drained queued explicit report',
+    );
+    assert.equal((hQueued.deliveredTurns.get('lead-h405r2-q') ?? []).filter((t) => t.text.includes('HOST_NO_DUP_AUTO_AFTER_QUEUED')).length, 0);
+    assert.equal(hQueued.coordinator.getQueueControlSnapshot('lead-h405r2-q').pendingQueue.length, 0);
+    await hQueued.closeWithoutDelete();
+
+    for (const mode of ['unknown', 'rejected']) {
+      const hR = await openRealHostOrcaEnv();
+      seedTeam(hR.rawDb, `team-h405r2-${mode}`, `lead-h405r2-${mode}`, [
+        { workerId: `wh5-${mode}-m`, sessionId: `sh5-${mode}-m`, label: 'Main' },
+        { workerId: `wh5-${mode}-p`, sessionId: `sh5-${mode}-p`, label: 'Peer' },
+      ]);
+      await hR.hub.setTeamLinks({
+        teamId: `team-h405r2-${mode}`,
+        actor: 'lead',
+        changes: [{ memberASessionId: `sh5-${mode}-m`, memberBSessionId: `sh5-${mode}-p`, action: 'connect' }],
+      });
+      await hR.team.sendToWorker({ callerLeadSessionId: `lead-h405r2-${mode}`, targetSessionId: `sh5-${mode}-m`, message: 'HOST_TASK_A' });
+      await settleUntil(() => (hR.deliveredTurns.get(`sh5-${mode}-m`)?.length ?? 0) === 1, 'Main got A');
+      const idA = hR.deliveredTurns.get(`sh5-${mode}-m`).at(-1).clientId;
+      const q = await hR.hub.sendPeerMessage({ senderSessionId: `sh5-${mode}-m`, recipientSessionId: `sh5-${mode}-p`, requestId: `h405r2-${mode}-q`, body: 'Q' });
+      assert.equal(q.ok, true);
+      await settleUntil(() => (hR.deliveredTurns.get(`sh5-${mode}-p`)?.length ?? 0) === 1, 'Peer got Q');
+      await hR.finishTurn(`sh5-${mode}-m`, 'WAIT');
+      await hR.hub.sendPeerMessage({
+        senderSessionId: `sh5-${mode}-p`,
+        recipientSessionId: `sh5-${mode}-m`,
+        requestId: `h405r2-${mode}-a`,
+        messageKind: 'reply',
+        expectsReply: false,
+        replyToMessageIds: [q.message.id],
+        body: 'ANS',
+      });
+      await hR.finishTurn(`sh5-${mode}-p`, 'replied');
+      await settleUntil(() => (hR.deliveredTurns.get(`sh5-${mode}-m`)?.length ?? 0) === 2, 'Main resumed A');
+      await hR.team.sendToWorker({ callerLeadSessionId: `lead-h405r2-${mode}`, targetSessionId: `sh5-${mode}-m`, message: 'HOST_TASK_B' });
+      const idB = hR.coordinator.getQueueControlSnapshot(`sh5-${mode}-m`).pendingQueue[0]?.clientId;
+      assert.ok(idB);
+      hR.coordinator.hold(`sh5-${mode}-m`, idB);
+
+      const finish = hR.team.captureLocalWorkerReport(`sh5-${mode}-m`);
+      await finish(mode === 'unknown', { delivered: false });
+      assert.equal(hR.team.getWorkerPendingLeadAssignments(`sh5-${mode}-m`).find((a) => a.assignmentId === idB)?.status, 'active');
+      await hR.finishTurn(`sh5-${mode}-m`, 'HOST_FINAL_A_FALLBACK');
+      if (mode === 'unknown') {
+        assert.equal(hR.team.getWorkerPendingLeadAssignments(`sh5-${mode}-m`).find((a) => a.assignmentId === idA)?.status, 'delivery_unknown');
+        assert.equal((hR.deliveredTurns.get(`lead-h405r2-${mode}`) ?? []).length, 0);
+      } else {
+        await settleUntil(
+          () => (hR.deliveredTurns.get(`lead-h405r2-${mode}`) ?? []).some((t) => t.text.includes('HOST_FINAL_A_FALLBACK')),
+          'Lead got rejected fallback',
+        );
+        assert.equal(hR.team.getWorkerPendingLeadAssignments(`sh5-${mode}-m`).find((a) => a.assignmentId === idA)?.status, 'settled');
+      }
+      assert.equal(hR.team.getWorkerPendingLeadAssignments(`sh5-${mode}-m`).find((a) => a.assignmentId === idB)?.status, 'active');
+      await hR.closeWithoutDelete();
+    }
+
+    const hE1 = await openRealHostOrcaEnv();
+    const { profileDir, ownerId } = hE1;
+    seedTeam(hE1.rawDb, 'team-h405r2-rst', 'lead-h405r2-rst', [
+      { workerId: 'wh5r-m', sessionId: 'sh5r-m', label: 'Main' },
+      { workerId: 'wh5r-p', sessionId: 'sh5r-p', label: 'Peer' },
+    ]);
+    await hE1.hub.setTeamLinks({
+      teamId: 'team-h405r2-rst',
+      actor: 'lead',
+      changes: [{ memberASessionId: 'sh5r-m', memberBSessionId: 'sh5r-p', action: 'connect' }],
+    });
+    await hE1.team.sendToWorker({ callerLeadSessionId: 'lead-h405r2-rst', targetSessionId: 'sh5r-m', message: 'HOST_TASK_A_RST' });
+    await settleUntil(() => (hE1.deliveredTurns.get('sh5r-m')?.length ?? 0) === 1, 'Main got A rst');
+    const qR = await hE1.hub.sendPeerMessage({ senderSessionId: 'sh5r-m', recipientSessionId: 'sh5r-p', requestId: 'h405r2-rq', body: 'QR' });
+    assert.equal(qR.ok, true);
+    await hE1.finishTurn('sh5r-m', 'WAIT_RST');
+    await hE1.closeWithoutDelete();
+
+    const hE2 = await openRealHostOrcaEnv({ profileDir, ownerId });
+    await hE2.hub.sendPeerMessage({
+      senderSessionId: 'sh5r-p',
+      recipientSessionId: 'sh5r-m',
+      requestId: 'h405r2-ra',
+      messageKind: 'reply',
+      expectsReply: false,
+      replyToMessageIds: [qR.message.id],
+      body: 'ANS_RST',
+    });
+    await settleUntil(() => (hE2.deliveredTurns.get('sh5r-m')?.length ?? 0) === 1, 'Main resumed after restart');
+    await hE2.explicitReportToLead({
+      workerSessionId: 'sh5r-m',
+      workerId: 'wh5r-m',
+      leadSessionId: 'lead-h405r2-rst',
+      message: 'HOST_EXPLICIT_AFTER_RESTART',
+    });
+    await hE2.finishTurn('sh5r-m', 'HOST_NO_DUP_AFTER_RESTART');
+    await settleUntil(
+      () => (hE2.deliveredTurns.get('lead-h405r2-rst') ?? []).some((t) => t.text.includes('HOST_EXPLICIT_AFTER_RESTART')),
+      'Lead got explicit after restart',
+    );
+    assert.equal((hE2.deliveredTurns.get('lead-h405r2-rst') ?? []).length, 1);
+    assert.equal(hE2.coordinator.getQueueControlSnapshot('lead-h405r2-rst').pendingQueue.length, 0);
+    await hE2.closeWithoutDelete();
+
+    const hLate = await openRealHostOrcaEnv();
+    seedTeam(hLate.rawDb, 'team-h405r2-late', 'lead-h405r2-late', [
+      { workerId: 'wh5l-m', sessionId: 'sh5l-m', label: 'Main' },
+      { workerId: 'wh5l-p', sessionId: 'sh5l-p', label: 'Peer' },
+    ]);
+    await hLate.hub.setTeamLinks({
+      teamId: 'team-h405r2-late',
+      actor: 'lead',
+      changes: [{ memberASessionId: 'sh5l-m', memberBSessionId: 'sh5l-p', action: 'connect' }],
+    });
+    await hLate.team.sendToWorker({ callerLeadSessionId: 'lead-h405r2-late', targetSessionId: 'sh5l-m', message: 'HOST_LATE_A' });
+    await settleUntil(() => (hLate.deliveredTurns.get('sh5l-m')?.length ?? 0) === 1, 'Main got LATE_A');
+    const idLA = hLate.deliveredTurns.get('sh5l-m').at(-1).clientId;
+    const qLA = await hLate.hub.sendPeerMessage({ senderSessionId: 'sh5l-m', recipientSessionId: 'sh5l-p', requestId: 'h405r2-lq', body: 'QL' });
+    assert.equal(qLA.ok, true);
+    await settleUntil(() => (hLate.deliveredTurns.get('sh5l-p')?.length ?? 0) === 1, 'Peer got QL');
+    await hLate.finishTurn('sh5l-m', 'WAIT_L');
+    await hLate.hub.sendPeerMessage({
+      senderSessionId: 'sh5l-p',
+      recipientSessionId: 'sh5l-m',
+      requestId: 'h405r2-la',
+      messageKind: 'reply',
+      expectsReply: false,
+      replyToMessageIds: [qLA.message.id],
+      body: 'ANS_L',
+    });
+    await hLate.finishTurn('sh5l-p', 'replied');
+    await settleUntil(() => (hLate.deliveredTurns.get('sh5l-m')?.length ?? 0) === 2, 'Main resumed LATE_A');
+    const lateFinishA = hLate.team.captureLocalWorkerReport('sh5l-m');
+    const endA = hLate.finishTurn('sh5l-m', 'HOST_LATE_AUTO_A');
+    await hLate.team.sendToWorker({ callerLeadSessionId: 'lead-h405r2-late', targetSessionId: 'sh5l-m', message: 'HOST_LATE_B' });
+    await lateFinishA(true, { delivered: true });
+    await endA;
+    await settleUntil(() => (hLate.deliveredTurns.get('sh5l-m')?.length ?? 0) === 3, 'Main started LATE_B');
+    const idLB = hLate.deliveredTurns.get('sh5l-m').at(-1).clientId;
+    assert.equal(hLate.team.getWorkerPendingLeadAssignments('sh5l-m').find((a) => a.assignmentId === idLA)?.status, 'settled');
+    assert.equal(hLate.team.getWorkerPendingLeadAssignments('sh5l-m').find((a) => a.assignmentId === idLB)?.status, 'active');
+    await hLate.finishTurn('sh5l-m', 'HOST_FINAL_LATE_B');
+    await settleUntil(
+      () => (hLate.deliveredTurns.get('lead-h405r2-late') ?? []).some((t) => t.text.includes('HOST_FINAL_LATE_B')),
+      'Lead got FINAL_LATE_B',
+    );
+    assert.equal(hLate.team.getWorkerPendingLeadAssignments('sh5l-m').find((a) => a.assignmentId === idLB)?.status, 'settled');
+    await hLate.closeWithoutDelete();
+
+    const hMultiExp = await openRealHostOrcaEnv();
+    seedTeam(hMultiExp.rawDb, 'team-h405r2-me', 'lead-h405r2-me', [
+      { workerId: 'wh5me-m', sessionId: 'sh5me-m', label: 'Main' },
+      { workerId: 'wh5me-p', sessionId: 'sh5me-p', label: 'Peer' },
+    ]);
+    await hMultiExp.hub.setTeamLinks({
+      teamId: 'team-h405r2-me',
+      actor: 'lead',
+      changes: [{ memberASessionId: 'sh5me-m', memberBSessionId: 'sh5me-p', action: 'connect' }],
+    });
+    await hMultiExp.team.sendToWorker({ callerLeadSessionId: 'lead-h405r2-me', targetSessionId: 'sh5me-m', message: 'HOST_ME_A' });
+    await settleUntil(() => (hMultiExp.deliveredTurns.get('sh5me-m')?.length ?? 0) === 1, 'Main got ME_A');
+    const qMe1 = await hMultiExp.hub.sendPeerMessage({ senderSessionId: 'sh5me-m', recipientSessionId: 'sh5me-p', requestId: 'h405r2-me1', body: 'Q1' });
+    assert.equal(qMe1.ok, true);
+    await hMultiExp.finishTurn('sh5me-m', 'WAIT1');
+    await hMultiExp.team.sendToWorker({ callerLeadSessionId: 'lead-h405r2-me', targetSessionId: 'sh5me-m', message: 'HOST_ME_B' });
+    await settleUntil(() => (hMultiExp.deliveredTurns.get('sh5me-m')?.length ?? 0) === 2, 'Main got ME_B');
+    const qMe2 = await hMultiExp.hub.sendPeerMessage({ senderSessionId: 'sh5me-m', recipientSessionId: 'sh5me-p', requestId: 'h405r2-me2', body: 'Q2' });
+    assert.equal(qMe2.ok, true);
+    await hMultiExp.finishTurn('sh5me-m', 'WAIT2');
+    await hMultiExp.hub.sendPeerMessage({
+      senderSessionId: 'sh5me-p',
+      recipientSessionId: 'sh5me-m',
+      requestId: 'h405r2-meboth',
+      messageKind: 'reply',
+      expectsReply: false,
+      replyToMessageIds: [qMe1.message.id, qMe2.message.id],
+      body: 'BOTH_ANS',
+    });
+    await hMultiExp.finishTurn('sh5me-p', 'replied');
+    await settleUntil(() => (hMultiExp.deliveredTurns.get('sh5me-m')?.length ?? 0) === 3, 'Main resumed both');
+    await hMultiExp.explicitReportToLead({
+      workerSessionId: 'sh5me-m',
+      workerId: 'wh5me-m',
+      leadSessionId: 'lead-h405r2-me',
+      message: 'HOST_UNATTRIBUTED_EXPLICIT_MULTI',
+    });
+    await settleUntil(
+      () => (hMultiExp.deliveredTurns.get('lead-h405r2-me')?.length ?? 0) === 1
+        && hMultiExp.maker.getSession('lead-h405r2-me')?.isTurnRunning() === true,
+      'Lead received unattributed explicit report',
+    );
+    assert.equal(hMultiExp.team.getWorkerPendingLeadAssignments('sh5me-m').every((a) => a.status === 'waiting_peer'), true);
+    await hMultiExp.finishTurn('sh5me-m', 'HOST_MULTI_FINAL_TEXT');
+    await settleUntil(
+      () =>
+        (hMultiExp.deliveredTurns.get('lead-h405r2-me') ?? []).some((t) => t.text.includes('reminder'))
+        || hMultiExp.coordinator.hasQueuedItemWhere('lead-h405r2-me', (it) => it.clientId.startsWith('orca-ab-multi:')),
+      'Reminder emitted for multi-assignment turn',
+    );
+    const leadMultiSess = hMultiExp.maker.getSession('lead-h405r2-me');
+    if (leadMultiSess?.isTurnRunning()) {
+      leadMultiSess.emit({ type: 'text', source: 'claude-code', data: { text: 'Ack explicit' } });
+      leadMultiSess.emit({ type: 'done', source: 'claude-code' });
+    }
+    await settleUntil(
+      () => (hMultiExp.deliveredTurns.get('lead-h405r2-me') ?? []).some((t) => t.text.includes('reminder')),
+      'Lead drained reminder',
+    );
+    const remTurn = (hMultiExp.deliveredTurns.get('lead-h405r2-me') ?? []).find((t) => t.text.includes('reminder'));
+    assert.equal(remTurn.text.includes('HOST_MULTI_FINAL_TEXT'), false);
+    assert.equal(hMultiExp.team.getWorkerPendingLeadAssignments('sh5me-m').every((a) => a.status === 'reminded'), true);
+    await hMultiExp.closeWithoutDelete();
   });
 });

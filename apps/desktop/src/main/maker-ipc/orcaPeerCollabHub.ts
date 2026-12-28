@@ -322,6 +322,15 @@ export interface OrcaPeerCollabHub {
   flushPendingReviewNotices(params?: {
     teamId?: string;
   }): Promise<{ notifiedReviewKeys: string[] }>;
+  resolveTurnLeadAssignments(params: {
+    sessionId: string;
+    deliveredTurn: ActiveTurnDeliveredSnapshot | null;
+  }): Promise<{
+    provenanceComplete: boolean;
+    enteredLeadAssignmentIds: string[];
+    resumedLeadAssignmentIds: string[];
+    participatingLeadAssignmentIds: string[];
+  }>;
   evaluateWorkerTurnPeerState(params: {
     sessionId: string;
     deliveredTurn?: ActiveTurnDeliveredSnapshot | null;
@@ -1478,98 +1487,13 @@ export function createOrcaPeerCollabHub(deps: OrcaPeerCollabHubDeps): OrcaPeerCo
     ) {
       const coordinator = deps.getCoordinator();
       const activeSnap = coordinator?.getActiveTurnDeliveredInputs(params.senderSessionId) ?? null;
-      if (activeSnap && activeSnap.provenanceComplete && activeSnap.inputs.length > 0) {
-        const resumedFromTurn = new Set<string>();
-        const peerLookupIds: string[] = [];
-        let hasUnattributableInput = false;
-        for (const entry of activeSnap.inputs) {
-          if (entry.sourceKind === 'orca-lead') continue;
-          if (entry.sourceKind === 'orca-peer') {
-            const directIds = [
-              ...(entry.orcaPeer?.replyToMessageIds ?? []),
-              ...(entry.orcaPeer?.replyToMessageId ? [entry.orcaPeer.replyToMessageId] : []),
-            ];
-            if (directIds.length > 0) {
-              peerLookupIds.push(...directIds);
-            } else {
-              const entryMsgId = entry.orcaPeer?.teamMessageId ?? entry.clientId;
-              if (entryMsgId) peerLookupIds.push(entryMsgId);
-              else hasUnattributableInput = true;
-            }
-          } else {
-            const noticeIds = parseNoticeQuestionIds(entry.clientId, ALL_WAIT_NOTICE_PREFIXES);
-            if (noticeIds.length > 0) {
-              peerLookupIds.push(...noticeIds);
-            } else {
-              hasUnattributableInput = true;
-            }
-          }
-        }
-        if (!hasUnattributableInput && peerLookupIds.length > 0) {
-          const lookedUp = await deps.store
-            .getMessagesByIds({ teamId: senderCtx.teamId, messageIds: peerLookupIds })
-            .catch(() => []);
-          const byId = new Map(lookedUp.map((m) => [m.id, m]));
-          const resolveCanon = (id: string): string => {
-            let cur = id;
-            const seen = new Set<string>();
-            while (cur && !seen.has(cur)) {
-              seen.add(cur);
-              const rec = byId.get(cur);
-              if (!rec?.mergedIntoMessageId) break;
-              cur = rec.mergedIntoMessageId;
-            }
-            return cur;
-          };
-          for (const entry of activeSnap.inputs) {
-            if (entry.sourceKind === 'orca-lead') continue;
-            if (entry.sourceKind === 'orca-peer') {
-              const entryMsg = byId.get(resolveCanon(entry.orcaPeer?.teamMessageId ?? entry.clientId));
-              const replyTargets = [
-                ...(entry.orcaPeer?.replyToMessageIds ?? []),
-                ...(entry.orcaPeer?.replyToMessageId ? [entry.orcaPeer.replyToMessageId] : []),
-                ...(entryMsg?.replyToMessageIds ?? []),
-              ];
-              if (replyTargets.length === 0) {
-                hasUnattributableInput = true;
-                break;
-              }
-              let matchedAllTargets = true;
-              for (const rawTarget of replyTargets) {
-                const q = byId.get(resolveCanon(rawTarget)) ?? byId.get(rawTarget);
-                if (q && q.senderSessionId === params.senderSessionId && q.assignmentId) {
-                  resumedFromTurn.add(q.assignmentId);
-                } else {
-                  matchedAllTargets = false;
-                  break;
-                }
-              }
-              if (!matchedAllTargets) {
-                hasUnattributableInput = true;
-                break;
-              }
-            } else {
-              const noticeIds = parseNoticeQuestionIds(entry.clientId, ALL_WAIT_NOTICE_PREFIXES);
-              for (const rawTarget of noticeIds) {
-                const q = byId.get(resolveCanon(rawTarget)) ?? byId.get(rawTarget);
-                if (q && q.senderSessionId === params.senderSessionId && q.assignmentId) {
-                  resumedFromTurn.add(q.assignmentId);
-                } else {
-                  hasUnattributableInput = true;
-                  break;
-                }
-              }
-              if (hasUnattributableInput) break;
-            }
-          }
-        }
-        if (!hasUnattributableInput) {
-          const enteredLead = resolveEnteredLeadAssignmentIds(activeSnap.inputs, resumedFromTurn);
-          const allAttributed = new Set<string>([...enteredLead, ...resumedFromTurn]);
-          if (allAttributed.size === 1) {
-            resolvedAssignmentId = [...allAttributed][0]!;
-          }
-        }
+      const attribution = await resolveTurnLeadAssignments({
+        sessionId: params.senderSessionId,
+        deliveredTurn: activeSnap,
+        teamId: senderCtx.teamId,
+      });
+      if (attribution.provenanceComplete && attribution.participatingLeadAssignmentIds.length === 1) {
+        resolvedAssignmentId = attribution.participatingLeadAssignmentIds[0]!;
       }
     }
 
@@ -2450,6 +2374,112 @@ export function createOrcaPeerCollabHub(deps: OrcaPeerCollabHubDeps): OrcaPeerCo
     return notifiedKeys;
   }
 
+  async function resolveTurnLeadAssignments(params: {
+    sessionId: string;
+    deliveredTurn: ActiveTurnDeliveredSnapshot | null;
+    teamId?: string;
+  }): Promise<{
+    provenanceComplete: boolean;
+    enteredLeadAssignmentIds: string[];
+    resumedLeadAssignmentIds: string[];
+    participatingLeadAssignmentIds: string[];
+  }> {
+    const snap = params.deliveredTurn;
+    if (!snap || snap.inputs.length === 0) {
+      return {
+        provenanceComplete: Boolean(snap?.provenanceComplete),
+        enteredLeadAssignmentIds: [],
+        resumedLeadAssignmentIds: [],
+        participatingLeadAssignmentIds: [],
+      };
+    }
+    const resumedLeadSet = new Set<string>();
+    const teamId = params.teamId ?? (await deps.resolveTeamContext(params.sessionId).catch(() => null))?.teamId;
+    if (teamId) {
+      const lookupIds: string[] = [];
+      for (const entry of snap.inputs) {
+        if (entry.sourceKind === 'orca-lead') continue;
+        if (entry.sourceKind === 'orca-peer') {
+          const msgId = entry.orcaPeer?.teamMessageId ?? entry.clientId;
+          if (msgId) lookupIds.push(msgId);
+          for (const alias of entry.mergedClientIds ?? []) {
+            if (alias) lookupIds.push(alias);
+          }
+          for (const targetId of entry.orcaPeer?.replyToMessageIds ?? []) {
+            if (targetId) lookupIds.push(targetId);
+          }
+          if (entry.orcaPeer?.replyToMessageId) {
+            lookupIds.push(entry.orcaPeer.replyToMessageId);
+          }
+        } else {
+          const noticeIds = parseNoticeQuestionIds(entry.clientId, ALL_WAIT_NOTICE_PREFIXES);
+          if (noticeIds.length > 0) lookupIds.push(...noticeIds);
+        }
+      }
+      if (lookupIds.length > 0) {
+        const lookedUp = await deps.store
+          .getMessagesByIds({ teamId, messageIds: lookupIds })
+          .catch(() => []);
+        const byId = new Map(lookedUp.map((m) => [m.id, m]));
+        const resolveCanon = (id: string): string => {
+          let cur = id;
+          const seen = new Set<string>();
+          while (cur && !seen.has(cur)) {
+            seen.add(cur);
+            const rec = byId.get(cur);
+            if (!rec?.mergedIntoMessageId) break;
+            cur = rec.mergedIntoMessageId;
+          }
+          return cur;
+        };
+        for (const entry of snap.inputs) {
+          if (entry.sourceKind === 'orca-lead') continue;
+          if (entry.sourceKind === 'orca-peer') {
+            const entryMsgIds = [
+              entry.orcaPeer?.teamMessageId ?? entry.clientId,
+              ...(entry.mergedClientIds ?? []),
+            ].filter(Boolean);
+            const replyTargets: string[] = [
+              ...(entry.orcaPeer?.replyToMessageIds ?? []),
+              ...(entry.orcaPeer?.replyToMessageId ? [entry.orcaPeer.replyToMessageId] : []),
+            ];
+            for (const rawEntryId of entryMsgIds) {
+              const rec = byId.get(resolveCanon(rawEntryId)) ?? byId.get(rawEntryId);
+              if (rec?.replyToMessageIds?.length) {
+                replyTargets.push(...rec.replyToMessageIds);
+              }
+            }
+            for (const rawTarget of replyTargets) {
+              const q = byId.get(resolveCanon(rawTarget)) ?? byId.get(rawTarget);
+              if (q && q.senderSessionId === params.sessionId && q.assignmentId) {
+                resumedLeadSet.add(q.assignmentId);
+              }
+            }
+          } else {
+            const noticeIds = parseNoticeQuestionIds(entry.clientId, ALL_WAIT_NOTICE_PREFIXES);
+            for (const rawTarget of noticeIds) {
+              const q = byId.get(resolveCanon(rawTarget)) ?? byId.get(rawTarget);
+              if (q && q.senderSessionId === params.sessionId && q.assignmentId) {
+                resumedLeadSet.add(q.assignmentId);
+              }
+            }
+          }
+        }
+      }
+    }
+    const enteredLeadAssignmentIds = resolveEnteredLeadAssignmentIds(snap.inputs, resumedLeadSet);
+    const resumedLeadAssignmentIds = [...resumedLeadSet];
+    const participatingLeadAssignmentIds = [
+      ...new Set([...enteredLeadAssignmentIds, ...resumedLeadAssignmentIds]),
+    ];
+    return {
+      provenanceComplete: snap.provenanceComplete,
+      enteredLeadAssignmentIds,
+      resumedLeadAssignmentIds,
+      participatingLeadAssignmentIds,
+    };
+  }
+
   async function evaluateWorkerTurnPeerState(params: {
     sessionId: string;
     deliveredTurn?: ActiveTurnDeliveredSnapshot | null;
@@ -3079,6 +3109,7 @@ export function createOrcaPeerCollabHub(deps: OrcaPeerCollabHubDeps): OrcaPeerCo
     listTeamMessages,
     listPendingReportReviews,
     flushPendingReviewNotices,
+    resolveTurnLeadAssignments,
     evaluateWorkerTurnPeerState,
     recoverPeerCollabOnStartup,
     handlePeerCollabHotDisabled,

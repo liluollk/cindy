@@ -2881,4 +2881,616 @@ describe('Orca peer collab AutoBridge, restart recovery, and 4-worker integratio
     await hLeadUnc.completeTurn('sd11-lu', 'SECOND_MUST_NOT_RESEND');
     expect(hLeadUnc.team.getWorkerPendingLeadAssignments('sd11-lu').find((a) => a.assignmentId === idLU)?.status).toBe('delivery_unknown');
   });
+
+  it('4.02-C r2: Desktop unified Lead attribution survives peer notice/correction/request and user steer (before & after ask), restart, pure-peer non-blocking, true multi-assignment, and incomplete provenance', async () => {
+    const scenarios = ['control', 'notice', 'correction', 'request', 'user'] as const;
+    const orders = ['before', 'after'] as const;
+    for (const kind of scenarios) {
+      for (const order of orders) {
+        if (kind === 'control' && order === 'after') continue;
+        const h = createDesktopPr4Harness();
+        disposers.push(() => h.dispose());
+        seedTeam(h.rawDb, 'team-d402r2', 'lead-d402r2', [
+          { workerId: 'wd-m', sessionId: 'sd-m', label: 'Main' },
+          { workerId: 'wd-p', sessionId: 'sd-p', label: 'Peer' },
+          { workerId: 'wd-x', sessionId: 'sd-x', label: 'Other' },
+        ]);
+        await h.hub.setTeamLinks({
+          teamId: 'team-d402r2',
+          actor: 'lead',
+          changes: [
+            { memberASessionId: 'sd-m', memberBSessionId: 'sd-p', action: 'connect' },
+            { memberASessionId: 'sd-m', memberBSessionId: 'sd-x', action: 'connect' },
+          ],
+        });
+        const assigned = await h.team.sendToWorker({
+          callerLeadSessionId: 'lead-d402r2',
+          targetSessionId: 'sd-m',
+          message: `TASK_${kind}_${order}`,
+        });
+        expect(assigned.ok).toBe(true);
+        const idA = (h.deliveredTurns.get('sd-m') ?? []).at(-1)!.clientId;
+
+        const injectSteer = async () => {
+          if (kind === 'notice') {
+            const n = await h.hub.sendPeerMessage({
+              senderSessionId: 'sd-x',
+              recipientSessionId: 'sd-m',
+              requestId: `d402r2-n-${order}`,
+              messageKind: 'notice',
+              expectsReply: false,
+              delivery: 'steer',
+              body: 'FYI_NOTICE',
+            });
+            expect(n.ok).toBe(true);
+          } else if (kind === 'correction') {
+            const base = await h.hub.sendPeerMessage({
+              senderSessionId: 'sd-x',
+              recipientSessionId: 'sd-m',
+              requestId: `d402r2-c0-${order}`,
+              messageKind: 'notice',
+              expectsReply: false,
+              delivery: 'steer',
+              body: 'OLD_FACT',
+            });
+            if (!base.ok) throw new Error('expected base notice');
+            const corr = await h.hub.sendPeerMessage({
+              senderSessionId: 'sd-x',
+              recipientSessionId: 'sd-m',
+              requestId: `d402r2-c1-${order}`,
+              messageKind: 'correction',
+              correctsMessageId: base.message.id,
+              expectsReply: false,
+              delivery: 'steer',
+              body: 'NEW_FACT',
+            });
+            expect(corr.ok).toBe(true);
+          } else if (kind === 'request') {
+            const req = await h.hub.sendPeerMessage({
+              senderSessionId: 'sd-x',
+              recipientSessionId: 'sd-m',
+              requestId: `d402r2-q-${order}`,
+              messageKind: 'request',
+              expectsReply: true,
+              delivery: 'steer',
+              body: 'OTHER_PEER_QUESTION',
+            });
+            expect(req.ok).toBe(true);
+          } else if (kind === 'user') {
+            const userClientId = `d402r2-user-${order}`;
+            await h.coordinator.steer('sd-m', {
+              clientId: userClientId,
+              text: 'User clarification steer',
+              persistedContent: 'User clarification steer',
+              model: 'claude-sonnet-4-6',
+              effort: 'medium',
+              permissionMode: 'default',
+              workingDir: '/tmp/orca-pr4',
+              chatMessage: {
+                clientId: userClientId,
+                role: 'user',
+                content: 'User clarification steer',
+                createdAt: new Date().toISOString(),
+              },
+              createOpts: {
+                agentKind: 'claude-code',
+                workingDir: '/tmp/orca-pr4',
+                model: 'claude-sonnet-4-6',
+                permissionMode: 'default',
+              },
+            });
+          }
+        };
+
+        let qId = '';
+        if (order === 'before') {
+          await injectSteer();
+          const q = await h.hub.sendPeerMessage({
+            senderSessionId: 'sd-m',
+            recipientSessionId: 'sd-p',
+            requestId: `d402r2-ask-${kind}-${order}`,
+            body: 'NEED_PEER_FACT',
+          });
+          if (!q.ok) throw new Error('expected peer question');
+          qId = q.message.id;
+        } else {
+          const q = await h.hub.sendPeerMessage({
+            senderSessionId: 'sd-m',
+            recipientSessionId: 'sd-p',
+            requestId: `d402r2-ask-${kind}-${order}`,
+            body: 'NEED_PEER_FACT',
+          });
+          if (!q.ok) throw new Error('expected peer question');
+          qId = q.message.id;
+          await injectSteer();
+        }
+
+        const persistedAttr = (h.rawDb.prepare(`SELECT assignment_id FROM orca_team_messages WHERE id = ?`).get(qId) as { assignment_id: string | null } | undefined)?.assignment_id;
+        expect(persistedAttr).toBe(idA);
+
+        await h.completeTurn('sd-m', 'WAITING_ON_PEER_TEXT');
+        expect(h.team.getWorkerPendingLeadAssignments('sd-m').find((a) => a.assignmentId === idA)?.status).toBe('waiting_peer');
+        expect(h.deliveredTurns.get('lead-d402r2') ?? []).toHaveLength(0);
+
+        if (kind === 'request') {
+          expect(h.deliveredTurns.get('sd-x') ?? []).toHaveLength(0);
+        }
+
+        const ans = await h.hub.sendPeerMessage({
+          senderSessionId: 'sd-p',
+          recipientSessionId: 'sd-m',
+          requestId: `d402r2-ans-${kind}-${order}`,
+          messageKind: 'reply',
+          expectsReply: false,
+          replyToMessageIds: [qId],
+          body: 'PEER_FACT_42',
+        });
+        expect(ans.ok).toBe(true);
+        await h.completeTurn('sd-p', 'replied');
+        await settleUntil(() => h.busySessions.has('sd-m'), `Main resumed for ${kind}/${order}`);
+        await h.completeTurn('sd-m', `FINAL_${kind}_${order}`);
+        await settleUntil(
+          () => (h.deliveredTurns.get('lead-d402r2') ?? []).some((t) => t.text.includes(`FINAL_${kind}_${order}`)),
+          `Lead got final for ${kind}/${order}`,
+        );
+        if (kind === 'request') {
+          const xTurns = h.deliveredTurns.get('sd-x') ?? [];
+          expect(xTurns.some((t) => t.text.includes('WAITING_ON_PEER_TEXT') || t.text.includes(`FINAL_${kind}_${order}`))).toBe(false);
+          expect(xTurns.filter((t) => t.clientId.startsWith('orca-peer-noreply:'))).toHaveLength(1);
+          expect(xTurns[0]!.text).toContain('includes_final_text: false');
+        }
+        expect(h.team.getWorkerPendingLeadAssignments('sd-m').find((a) => a.assignmentId === idA)?.status).toBe('settled');
+        expect(h.team.hasPendingWorkerReport('sd-m')).toBe(false);
+        expect((h.deliveredTurns.get('lead-d402r2') ?? []).filter((t) => t.text.includes(`FINAL_${kind}_${order}`))).toHaveLength(1);
+      }
+    }
+
+    const dbDir = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-pr4-402r2-rst-'));
+    const dbPath = path.join(dbDir, 'pr4.sqlite');
+    disposers.push(async () => fs.rmSync(dbDir, { recursive: true, force: true }));
+    const hR1 = createDesktopPr4Harness({ dbPath });
+    disposers.push(() => hR1.dispose(true));
+    seedTeam(hR1.rawDb, 'team-d402r2-rst', 'lead-d402r2-rst', [
+      { workerId: 'wdr-m', sessionId: 'sdr-m', label: 'Main' },
+      { workerId: 'wdr-p', sessionId: 'sdr-p', label: 'Peer' },
+      { workerId: 'wdr-x', sessionId: 'sdr-x', label: 'Other' },
+    ]);
+    await hR1.hub.setTeamLinks({
+      teamId: 'team-d402r2-rst',
+      actor: 'lead',
+      changes: [
+        { memberASessionId: 'sdr-m', memberBSessionId: 'sdr-p', action: 'connect' },
+        { memberASessionId: 'sdr-m', memberBSessionId: 'sdr-x', action: 'connect' },
+      ],
+    });
+    await hR1.team.sendToWorker({ callerLeadSessionId: 'lead-d402r2-rst', targetSessionId: 'sdr-m', message: 'TASK_RESTART_NOTICE' });
+    const idRst = (hR1.deliveredTurns.get('sdr-m') ?? []).at(-1)!.clientId;
+    await hR1.hub.sendPeerMessage({
+      senderSessionId: 'sdr-x',
+      recipientSessionId: 'sdr-m',
+      requestId: 'd402r2-rst-n',
+      messageKind: 'notice',
+      expectsReply: false,
+      delivery: 'steer',
+      body: 'FYI_BEFORE_RESTART',
+    });
+    const qRst = await hR1.hub.sendPeerMessage({
+      senderSessionId: 'sdr-m',
+      recipientSessionId: 'sdr-p',
+      requestId: 'd402r2-rst-q',
+      body: 'Q_BEFORE_RESTART',
+    });
+    if (!qRst.ok) throw new Error('expected qRst');
+    expect(qRst.message.assignmentId).toBe(idRst);
+    await hR1.completeTurn('sdr-m', 'WAITING_BEFORE_RESTART');
+    await hR1.dispose(true);
+
+    const hR2 = createDesktopPr4Harness({ dbPath });
+    disposers.push(() => hR2.dispose(true));
+    const ansRst = await hR2.hub.sendPeerMessage({
+      senderSessionId: 'sdr-p',
+      recipientSessionId: 'sdr-m',
+      requestId: 'd402r2-rst-a',
+      messageKind: 'reply',
+      expectsReply: false,
+      replyToMessageIds: [qRst.message.id],
+      body: 'ANS_AFTER_RESTART',
+    });
+    expect(ansRst.ok).toBe(true);
+    await hR2.completeTurn('sdr-m', 'FINAL_AFTER_NOTICE_RESTART');
+    expect(hR2.autoBridgeCalls).toHaveLength(1);
+    expect(hR2.autoBridgeCalls[0]!.message).toContain('FINAL_AFTER_NOTICE_RESTART');
+
+    const hUnr = createDesktopPr4Harness();
+    disposers.push(() => hUnr.dispose());
+    seedTeam(hUnr.rawDb, 'team-d402r2-unr', 'lead-d402r2-unr', [
+      { workerId: 'wdu-m', sessionId: 'sdu-m', label: 'Main' },
+      { workerId: 'wdu-p', sessionId: 'sdu-p', label: 'Peer' },
+      { workerId: 'wdu-x', sessionId: 'sdu-x', label: 'Other' },
+    ]);
+    await hUnr.hub.setTeamLinks({
+      teamId: 'team-d402r2-unr',
+      actor: 'lead',
+      changes: [
+        { memberASessionId: 'sdu-m', memberBSessionId: 'sdu-p', action: 'connect' },
+        { memberASessionId: 'sdu-m', memberBSessionId: 'sdu-x', action: 'connect' },
+      ],
+    });
+    await hUnr.hub.sendPeerMessage({
+      senderSessionId: 'sdu-x',
+      recipientSessionId: 'sdu-m',
+      requestId: 'd402r2-unr-x',
+      messageKind: 'request',
+      expectsReply: true,
+      body: 'PURE_PEER_ASK',
+    });
+    const qPure = await hUnr.hub.sendPeerMessage({
+      senderSessionId: 'sdu-m',
+      recipientSessionId: 'sdu-p',
+      requestId: 'd402r2-unr-p',
+      body: 'PURE_PEER_SUBASK',
+    });
+    if (!qPure.ok) throw new Error('expected qPure');
+    expect(qPure.message.assignmentId).toBeNull();
+    await hUnr.completeTurn('sdu-m', 'WAITING_PURE_PEER');
+
+    await hUnr.team.sendToWorker({ callerLeadSessionId: 'lead-d402r2-unr', targetSessionId: 'sdu-m', message: 'UNRELATED_TASK_B' });
+    const idB = (hUnr.deliveredTurns.get('sdu-m') ?? []).at(-1)!.clientId;
+    await hUnr.completeTurn('sdu-m', 'FINAL_UNRELATED_B');
+    await settleUntil(
+      () => (hUnr.deliveredTurns.get('lead-d402r2-unr') ?? []).some((t) => t.text.includes('FINAL_UNRELATED_B')),
+      'Lead got unrelated B',
+    );
+    expect(hUnr.team.getWorkerPendingLeadAssignments('sdu-m').find((a) => a.assignmentId === idB)?.status).toBe('settled');
+    expect(hUnr.team.hasPendingWorkerReport('sdu-m')).toBe(false);
+    expect((hUnr.deliveredTurns.get('lead-d402r2-unr') ?? []).filter((t) => t.text.includes('FINAL_UNRELATED_B'))).toHaveLength(1);
+
+    const hMulti = createDesktopPr4Harness();
+    disposers.push(() => hMulti.dispose());
+    seedTeam(hMulti.rawDb, 'team-d402r2-m', 'lead-d402r2-m', [
+      { workerId: 'wdm-m', sessionId: 'sdm-m', label: 'Main' },
+      { workerId: 'wdm-p', sessionId: 'sdm-p', label: 'Peer' },
+      { workerId: 'wdm-x', sessionId: 'sdm-x', label: 'Other' },
+    ]);
+    await hMulti.hub.setTeamLinks({
+      teamId: 'team-d402r2-m',
+      actor: 'lead',
+      changes: [
+        { memberASessionId: 'sdm-m', memberBSessionId: 'sdm-p', action: 'connect' },
+        { memberASessionId: 'sdm-m', memberBSessionId: 'sdm-x', action: 'connect' },
+      ],
+    });
+    await hMulti.team.sendToWorker({ callerLeadSessionId: 'lead-d402r2-m', targetSessionId: 'sdm-m', message: 'MULTI_A' });
+    const qa = await hMulti.hub.sendPeerMessage({ senderSessionId: 'sdm-m', recipientSessionId: 'sdm-p', requestId: 'd402r2-ma', body: 'QA' });
+    if (!qa.ok) throw new Error('expected qa');
+    await hMulti.completeTurn('sdm-m', 'WAIT_A');
+    await hMulti.team.sendToWorker({ callerLeadSessionId: 'lead-d402r2-m', targetSessionId: 'sdm-m', message: 'MULTI_B' });
+    await hMulti.hub.sendPeerMessage({
+      senderSessionId: 'sdm-p',
+      recipientSessionId: 'sdm-m',
+      requestId: 'd402r2-ansa',
+      messageKind: 'reply',
+      expectsReply: false,
+      delivery: 'steer',
+      replyToMessageIds: [qa.message.id],
+      body: 'ANS_A',
+    });
+    await hMulti.hub.sendPeerMessage({
+      senderSessionId: 'sdm-x',
+      recipientSessionId: 'sdm-m',
+      requestId: 'd402r2-mn',
+      messageKind: 'notice',
+      expectsReply: false,
+      delivery: 'steer',
+      body: 'MULTI_FYI',
+    });
+    const qAmbig = await hMulti.hub.sendPeerMessage({ senderSessionId: 'sdm-m', recipientSessionId: 'sdm-p', requestId: 'd402r2-ambig', body: 'Q_AMBIG' });
+    if (!qAmbig.ok) throw new Error('expected qAmbig');
+    expect(qAmbig.message.assignmentId).toBeNull();
+    await hMulti.completeTurn('sdm-m', 'SHARED_WAITING_TEXT');
+    expect(hMulti.autoBridgeCalls).toHaveLength(1);
+    expect(hMulti.autoBridgeCalls[0]!.message).toContain('reminder');
+    expect(hMulti.autoBridgeCalls[0]!.message).not.toContain('SHARED_WAITING_TEXT');
+    expect(hMulti.team.getWorkerPendingLeadAssignments('sdm-m').every((a) => a.status === 'reminded')).toBe(true);
+
+    const hInc = createDesktopPr4Harness();
+    disposers.push(() => hInc.dispose());
+    seedTeam(hInc.rawDb, 'team-d402r2-inc', 'lead-d402r2-inc', [
+      { workerId: 'wdi-m', sessionId: 'sdi-m', label: 'Main' },
+      { workerId: 'wdi-p', sessionId: 'sdi-p', label: 'Peer' },
+    ]);
+    await hInc.hub.setTeamLinks({
+      teamId: 'team-d402r2-inc',
+      actor: 'lead',
+      changes: [{ memberASessionId: 'sdi-m', memberBSessionId: 'sdi-p', action: 'connect' }],
+    });
+    await hInc.team.sendToWorker({ callerLeadSessionId: 'lead-d402r2-inc', targetSessionId: 'sdi-m', message: 'INC_A' });
+    const idInc = (hInc.deliveredTurns.get('sdi-m') ?? []).at(-1)!.clientId;
+    const origGetInputs = hInc.coordinator.getActiveTurnDeliveredInputs.bind(hInc.coordinator);
+    hInc.coordinator.getActiveTurnDeliveredInputs = (sid: string, opts?: any) => {
+      const snap = origGetInputs(sid, opts);
+      if (sid === 'sdi-m' && snap) {
+        return { ...snap, provenanceComplete: false };
+      }
+      return snap;
+    };
+    const qInc = await hInc.hub.sendPeerMessage({ senderSessionId: 'sdi-m', recipientSessionId: 'sdi-p', requestId: 'd402r2-inc-q', body: 'Q_INC' });
+    if (!qInc.ok) throw new Error('expected qInc');
+    expect(qInc.message.assignmentId).toBeNull();
+    await hInc.completeTurn('sdi-m', 'STILL_WAITING_INCOMPLETE');
+    expect(hInc.autoBridgeCalls).toHaveLength(1);
+    expect(hInc.autoBridgeCalls[0]!.message).toContain('reminder');
+    expect(hInc.autoBridgeCalls[0]!.message).not.toContain('STILL_WAITING_INCOMPLETE');
+    expect(hInc.team.getWorkerPendingLeadAssignments('sdi-m').find((a) => a.assignmentId === idInc)?.status).toBe('reminded');
+  });
+
+  it('4.05-C r2: Desktop explicit report after peer wait settles resumed A without settling queued/held B across direct, queued, unknown, rejected, restart, late, and multi-assignment', async () => {
+    for (const waited of [true, false]) {
+      const h = createDesktopPr4Harness();
+      disposers.push(() => h.dispose());
+      seedTeam(h.rawDb, 'team-d405r2', 'lead-d405r2', [
+        { workerId: 'wd5-m', sessionId: 'sd5-m', label: 'Main' },
+        { workerId: 'wd5-p', sessionId: 'sd5-p', label: 'Peer' },
+      ]);
+      await h.hub.setTeamLinks({
+        teamId: 'team-d405r2',
+        actor: 'lead',
+        changes: [{ memberASessionId: 'sd5-m', memberBSessionId: 'sd5-p', action: 'connect' }],
+      });
+      await h.team.sendToWorker({ callerLeadSessionId: 'lead-d405r2', targetSessionId: 'sd5-m', message: 'TASK_A' });
+      const idA = (h.deliveredTurns.get('sd5-m') ?? []).at(-1)!.clientId;
+      if (waited) {
+        const q = await h.hub.sendPeerMessage({ senderSessionId: 'sd5-m', recipientSessionId: 'sd5-p', requestId: 'd405r2-q', body: 'Q' });
+        if (!q.ok) throw new Error('expected q');
+        await h.completeTurn('sd5-m', 'WAITING_A');
+        await h.hub.sendPeerMessage({
+          senderSessionId: 'sd5-p',
+          recipientSessionId: 'sd5-m',
+          requestId: 'd405r2-a',
+          messageKind: 'reply',
+          expectsReply: false,
+          replyToMessageIds: [q.message.id],
+          body: 'ANS',
+        });
+        await h.completeTurn('sd5-p', 'replied');
+      }
+      const sendB = await h.team.sendToWorker({ callerLeadSessionId: 'lead-d405r2', targetSessionId: 'sd5-m', message: 'TASK_B' });
+      expect(sendB.ok).toBe(true);
+      const idB = h.coordinator.getQueueControlSnapshot('sd5-m').pendingQueue[0]!.clientId;
+      h.coordinator.hold('sd5-m', idB);
+
+      const expRes = await h.explicitReportToLead({
+        workerSessionId: 'sd5-m',
+        workerId: 'wd5-m',
+        leadSessionId: 'lead-d405r2',
+        message: 'EXPLICIT_FINAL_A',
+      });
+      expect(expRes.ok).toBe(true);
+      expect(h.team.getWorkerPendingLeadAssignments('sd5-m').find((a) => a.assignmentId === idA)?.status).toBe('settled');
+      expect(h.team.getWorkerPendingLeadAssignments('sd5-m').find((a) => a.assignmentId === idB)?.status).toBe('active');
+
+      await h.completeTurn('sd5-m', 'AUTO_SHOULD_NOT_SEND_A');
+      expect(h.autoBridgeCalls).toHaveLength(0);
+      expect(h.coordinator.getQueueControlSnapshot('sd5-m').pendingQueue.some((i) => i.clientId === idB && i.held === true)).toBe(true);
+      expect(h.team.getWorkerPendingLeadAssignments('sd5-m').find((a) => a.assignmentId === idB)?.status).toBe('active');
+      expect((h.deliveredTurns.get('lead-d405r2') ?? []).filter((t) => t.text.includes('EXPLICIT_FINAL_A'))).toHaveLength(1);
+      h.finishLeadTurn('lead-d405r2');
+
+      h.coordinator.releaseHold('sd5-m', idB);
+      await settleUntil(() => (h.deliveredTurns.get('sd5-m') ?? []).some((t) => t.clientId === idB), 'Held B dequeued');
+      await h.completeTurn('sd5-m', 'FINAL_B_AFTER_RELEASE');
+      expect(h.team.getWorkerPendingLeadAssignments('sd5-m').find((a) => a.assignmentId === idB)?.status).toBe('settled');
+      expect(h.autoBridgeCalls).toHaveLength(1);
+      expect(h.autoBridgeCalls[0]!.message).toContain('FINAL_B_AFTER_RELEASE');
+    }
+
+    const hQueued = createDesktopPr4Harness();
+    disposers.push(() => hQueued.dispose());
+    seedTeam(hQueued.rawDb, 'team-d405r2-q', 'lead-d405r2-q', [
+      { workerId: 'wd5q-m', sessionId: 'sd5q-m', label: 'Main' },
+      { workerId: 'wd5q-p', sessionId: 'sd5q-p', label: 'Peer' },
+    ]);
+    await hQueued.hub.setTeamLinks({
+      teamId: 'team-d405r2-q',
+      actor: 'lead',
+      changes: [{ memberASessionId: 'sd5q-m', memberBSessionId: 'sd5q-p', action: 'connect' }],
+    });
+    await hQueued.team.sendToWorker({ callerLeadSessionId: 'lead-d405r2-q', targetSessionId: 'sd5q-m', message: 'TASK_AQ' });
+    const idAQ = (hQueued.deliveredTurns.get('sd5q-m') ?? []).at(-1)!.clientId;
+    const qAQ = await hQueued.hub.sendPeerMessage({ senderSessionId: 'sd5q-m', recipientSessionId: 'sd5q-p', requestId: 'd405r2-qq', body: 'QQ' });
+    if (!qAQ.ok) throw new Error('expected qAQ');
+    await hQueued.completeTurn('sd5q-m', 'WAITING_AQ');
+    await hQueued.hub.sendPeerMessage({
+      senderSessionId: 'sd5q-p',
+      recipientSessionId: 'sd5q-m',
+      requestId: 'd405r2-qa',
+      messageKind: 'reply',
+      expectsReply: false,
+      replyToMessageIds: [qAQ.message.id],
+      body: 'ANS_Q',
+    });
+    await hQueued.completeTurn('sd5q-p', 'replied');
+    hQueued.busySessions.add('lead-d405r2-q');
+    const queuedExp = await hQueued.explicitReportToLead({
+      workerSessionId: 'sd5q-m',
+      workerId: 'wd5q-m',
+      leadSessionId: 'lead-d405r2-q',
+      message: 'QUEUED_EXPLICIT_A',
+    });
+    expect(queuedExp.ok && queuedExp.mode === 'queued').toBe(true);
+    await hQueued.completeTurn('sd5q-m', 'NO_DUP_AUTO_AFTER_QUEUED');
+    expect(hQueued.autoBridgeCalls).toHaveLength(0);
+    expect(hQueued.team.getWorkerPendingLeadAssignments('sd5q-m').find((a) => a.assignmentId === idAQ)?.status).toBe('settled');
+    hQueued.finishLeadTurn('lead-d405r2-q');
+    await settleUntil(() => (hQueued.deliveredTurns.get('lead-d405r2-q') ?? []).some((t) => t.text.includes('QUEUED_EXPLICIT_A')), 'Lead drained queued explicit');
+    expect((hQueued.deliveredTurns.get('lead-d405r2-q') ?? []).filter((t) => t.text.includes('QUEUED_EXPLICIT_A'))).toHaveLength(1);
+
+    for (const mode of ['unknown', 'rejected'] as const) {
+      const hR = createDesktopPr4Harness();
+      disposers.push(() => hR.dispose());
+      seedTeam(hR.rawDb, `team-d405r2-${mode}`, `lead-d405r2-${mode}`, [
+        { workerId: `wd5-${mode}-m`, sessionId: `sd5-${mode}-m`, label: 'Main' },
+        { workerId: `wd5-${mode}-p`, sessionId: `sd5-${mode}-p`, label: 'Peer' },
+      ]);
+      await hR.hub.setTeamLinks({
+        teamId: `team-d405r2-${mode}`,
+        actor: 'lead',
+        changes: [{ memberASessionId: `sd5-${mode}-m`, memberBSessionId: `sd5-${mode}-p`, action: 'connect' }],
+      });
+      await hR.team.sendToWorker({ callerLeadSessionId: `lead-d405r2-${mode}`, targetSessionId: `sd5-${mode}-m`, message: 'TASK_A' });
+      const idA = (hR.deliveredTurns.get(`sd5-${mode}-m`) ?? []).at(-1)!.clientId;
+      const q = await hR.hub.sendPeerMessage({ senderSessionId: `sd5-${mode}-m`, recipientSessionId: `sd5-${mode}-p`, requestId: `d405r2-${mode}-q`, body: 'Q' });
+      if (!q.ok) throw new Error('expected q');
+      await hR.completeTurn(`sd5-${mode}-m`, 'WAIT');
+      await hR.hub.sendPeerMessage({
+        senderSessionId: `sd5-${mode}-p`,
+        recipientSessionId: `sd5-${mode}-m`,
+        requestId: `d405r2-${mode}-a`,
+        messageKind: 'reply',
+        expectsReply: false,
+        replyToMessageIds: [q.message.id],
+        body: 'ANS',
+      });
+      await hR.completeTurn(`sd5-${mode}-p`, 'replied');
+      await hR.team.sendToWorker({ callerLeadSessionId: `lead-d405r2-${mode}`, targetSessionId: `sd5-${mode}-m`, message: 'TASK_B' });
+      const idB = hR.coordinator.getQueueControlSnapshot(`sd5-${mode}-m`).pendingQueue[0]!.clientId;
+      hR.coordinator.hold(`sd5-${mode}-m`, idB);
+
+      const finish = hR.team.captureLocalWorkerReport(`sd5-${mode}-m`);
+      await finish(mode === 'unknown', { delivered: false });
+      expect(hR.team.getWorkerPendingLeadAssignments(`sd5-${mode}-m`).find((a) => a.assignmentId === idB)?.status).toBe('active');
+      await hR.completeTurn(`sd5-${mode}-m`, 'FINAL_A_FALLBACK');
+      if (mode === 'unknown') {
+        expect(hR.team.getWorkerPendingLeadAssignments(`sd5-${mode}-m`).find((a) => a.assignmentId === idA)?.status).toBe('delivery_unknown');
+        expect(hR.autoBridgeCalls).toHaveLength(0);
+      } else {
+        expect(hR.team.getWorkerPendingLeadAssignments(`sd5-${mode}-m`).find((a) => a.assignmentId === idA)?.status).toBe('settled');
+        expect(hR.autoBridgeCalls).toHaveLength(1);
+        expect(hR.autoBridgeCalls[0]!.message).toContain('FINAL_A_FALLBACK');
+      }
+      expect(hR.team.getWorkerPendingLeadAssignments(`sd5-${mode}-m`).find((a) => a.assignmentId === idB)?.status).toBe('active');
+    }
+
+    const dbDir = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-pr4-405r2-rst-'));
+    const dbPath = path.join(dbDir, 'pr4.sqlite');
+    disposers.push(async () => fs.rmSync(dbDir, { recursive: true, force: true }));
+    const hE1 = createDesktopPr4Harness({ dbPath });
+    disposers.push(() => hE1.dispose(true));
+    seedTeam(hE1.rawDb, 'team-d405r2-rst', 'lead-d405r2-rst', [
+      { workerId: 'wd5r-m', sessionId: 'sd5r-m', label: 'Main' },
+      { workerId: 'wd5r-p', sessionId: 'sd5r-p', label: 'Peer' },
+    ]);
+    await hE1.hub.setTeamLinks({
+      teamId: 'team-d405r2-rst',
+      actor: 'lead',
+      changes: [{ memberASessionId: 'sd5r-m', memberBSessionId: 'sd5r-p', action: 'connect' }],
+    });
+    await hE1.team.sendToWorker({ callerLeadSessionId: 'lead-d405r2-rst', targetSessionId: 'sd5r-m', message: 'TASK_A_RST' });
+    const qR = await hE1.hub.sendPeerMessage({ senderSessionId: 'sd5r-m', recipientSessionId: 'sd5r-p', requestId: 'd405r2-rq', body: 'QR' });
+    if (!qR.ok) throw new Error('expected qR');
+    await hE1.completeTurn('sd5r-m', 'WAIT_RST');
+    await hE1.dispose(true);
+
+    const hE2 = createDesktopPr4Harness({ dbPath });
+    disposers.push(() => hE2.dispose(true));
+    await hE2.hub.sendPeerMessage({
+      senderSessionId: 'sd5r-p',
+      recipientSessionId: 'sd5r-m',
+      requestId: 'd405r2-ra',
+      messageKind: 'reply',
+      expectsReply: false,
+      replyToMessageIds: [qR.message.id],
+      body: 'ANS_RST',
+    });
+    await hE2.explicitReportToLead({
+      workerSessionId: 'sd5r-m',
+      workerId: 'wd5r-m',
+      leadSessionId: 'lead-d405r2-rst',
+      message: 'EXPLICIT_AFTER_RESTART',
+    });
+    await hE2.completeTurn('sd5r-m', 'NO_DUP_AFTER_RESTART');
+    expect(hE2.autoBridgeCalls).toHaveLength(0);
+    expect((hE2.deliveredTurns.get('lead-d405r2-rst') ?? []).filter((t) => t.text.includes('EXPLICIT_AFTER_RESTART'))).toHaveLength(1);
+
+    const hLate = createDesktopPr4Harness();
+    disposers.push(() => hLate.dispose());
+    seedTeam(hLate.rawDb, 'team-d405r2-late', 'lead-d405r2-late', [
+      { workerId: 'wd5l-m', sessionId: 'sd5l-m', label: 'Main' },
+      { workerId: 'wd5l-p', sessionId: 'sd5l-p', label: 'Peer' },
+    ]);
+    await hLate.hub.setTeamLinks({
+      teamId: 'team-d405r2-late',
+      actor: 'lead',
+      changes: [{ memberASessionId: 'sd5l-m', memberBSessionId: 'sd5l-p', action: 'connect' }],
+    });
+    await hLate.team.sendToWorker({ callerLeadSessionId: 'lead-d405r2-late', targetSessionId: 'sd5l-m', message: 'LATE_A' });
+    const idLA = (hLate.deliveredTurns.get('sd5l-m') ?? []).at(-1)!.clientId;
+    const qLA = await hLate.hub.sendPeerMessage({ senderSessionId: 'sd5l-m', recipientSessionId: 'sd5l-p', requestId: 'd405r2-lq', body: 'QL' });
+    if (!qLA.ok) throw new Error('expected qLA');
+    await hLate.completeTurn('sd5l-m', 'WAIT_L');
+    await hLate.hub.sendPeerMessage({
+      senderSessionId: 'sd5l-p',
+      recipientSessionId: 'sd5l-m',
+      requestId: 'd405r2-la',
+      messageKind: 'reply',
+      expectsReply: false,
+      replyToMessageIds: [qLA.message.id],
+      body: 'ANS_L',
+    });
+    await hLate.completeTurn('sd5l-p', 'replied');
+    const lateFinishA = hLate.team.captureLocalWorkerReport('sd5l-m');
+    const endA = hLate.completeTurn('sd5l-m', 'LATE_AUTO_A');
+    await hLate.team.sendToWorker({ callerLeadSessionId: 'lead-d405r2-late', targetSessionId: 'sd5l-m', message: 'LATE_B' });
+    await lateFinishA(true, { delivered: true });
+    await endA;
+    await settleUntil(() => (hLate.deliveredTurns.get('sd5l-m') ?? []).length >= 3, 'B started after A');
+    const idLB = (hLate.deliveredTurns.get('sd5l-m') ?? []).at(-1)!.clientId;
+    expect(hLate.team.getWorkerPendingLeadAssignments('sd5l-m').find((a) => a.assignmentId === idLA)?.status).toBe('settled');
+    expect(hLate.team.getWorkerPendingLeadAssignments('sd5l-m').find((a) => a.assignmentId === idLB)?.status).toBe('active');
+    await hLate.completeTurn('sd5l-m', 'FINAL_LATE_B');
+    expect(hLate.team.getWorkerPendingLeadAssignments('sd5l-m').find((a) => a.assignmentId === idLB)?.status).toBe('settled');
+    expect(hLate.autoBridgeCalls.filter((c) => c.message.includes('FINAL_LATE_B'))).toHaveLength(1);
+
+    const hMultiExp = createDesktopPr4Harness();
+    disposers.push(() => hMultiExp.dispose());
+    seedTeam(hMultiExp.rawDb, 'team-d405r2-me', 'lead-d405r2-me', [
+      { workerId: 'wd5me-m', sessionId: 'sd5me-m', label: 'Main' },
+      { workerId: 'wd5me-p', sessionId: 'sd5me-p', label: 'Peer' },
+    ]);
+    await hMultiExp.hub.setTeamLinks({
+      teamId: 'team-d405r2-me',
+      actor: 'lead',
+      changes: [{ memberASessionId: 'sd5me-m', memberBSessionId: 'sd5me-p', action: 'connect' }],
+    });
+    await hMultiExp.team.sendToWorker({ callerLeadSessionId: 'lead-d405r2-me', targetSessionId: 'sd5me-m', message: 'ME_A' });
+    const qMe1 = await hMultiExp.hub.sendPeerMessage({ senderSessionId: 'sd5me-m', recipientSessionId: 'sd5me-p', requestId: 'd405r2-me1', body: 'Q1' });
+    if (!qMe1.ok) throw new Error('expected qMe1');
+    await hMultiExp.completeTurn('sd5me-m', 'WAIT1');
+    await hMultiExp.team.sendToWorker({ callerLeadSessionId: 'lead-d405r2-me', targetSessionId: 'sd5me-m', message: 'ME_B' });
+    const qMe2 = await hMultiExp.hub.sendPeerMessage({ senderSessionId: 'sd5me-m', recipientSessionId: 'sd5me-p', requestId: 'd405r2-me2', body: 'Q2' });
+    if (!qMe2.ok) throw new Error('expected qMe2');
+    await hMultiExp.completeTurn('sd5me-m', 'WAIT2');
+    await hMultiExp.hub.sendPeerMessage({
+      senderSessionId: 'sd5me-p',
+      recipientSessionId: 'sd5me-m',
+      requestId: 'd405r2-meboth',
+      messageKind: 'reply',
+      expectsReply: false,
+      replyToMessageIds: [qMe1.message.id, qMe2.message.id],
+      body: 'BOTH_ANS',
+    });
+    await hMultiExp.completeTurn('sd5me-p', 'replied');
+    await hMultiExp.explicitReportToLead({
+      workerSessionId: 'sd5me-m',
+      workerId: 'wd5me-m',
+      leadSessionId: 'lead-d405r2-me',
+      message: 'UNATTRIBUTED_EXPLICIT_MULTI',
+    });
+    expect(hMultiExp.team.getWorkerPendingLeadAssignments('sd5me-m').every((a) => a.status === 'waiting_peer')).toBe(true);
+    await hMultiExp.completeTurn('sd5me-m', 'MULTI_FINAL_TEXT');
+    expect(hMultiExp.autoBridgeCalls).toHaveLength(1);
+    expect(hMultiExp.autoBridgeCalls[0]!.message).toContain('reminder');
+    expect(hMultiExp.autoBridgeCalls[0]!.message).not.toContain('MULTI_FINAL_TEXT');
+    expect(hMultiExp.team.getWorkerPendingLeadAssignments('sd5me-m').every((a) => a.status === 'reminded')).toBe(true);
+  });
 });
